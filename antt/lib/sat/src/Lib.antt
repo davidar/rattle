@@ -1,0 +1,5 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Propositional satisfiability, checked: CNF formulas over the native numbers, and a proved checker of LRAT
+-- certificates, so that an untrusted SAT solver can find a refutation and the kernel can check it.
+pub mod Sat

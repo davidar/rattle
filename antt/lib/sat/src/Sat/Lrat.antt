@@ -1,0 +1,210 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A checker of LRAT refutations, and its soundness: if `check_refutation f cert` computes to `true`, no
+-- assignment satisfies the formula f.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌/◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+from sat.Sat.Cnf use cval, fval, lval, lval-neg, neg
+
+-- ---- a partial assignment: the list of literals it makes true
+
+unfoldable pub mem : ℕ → List ℕ → Bool
+mem l [] = false
+mem l (k ∷ a) = cond (eqb l k) true (mem l a)
+
+-- every literal of the list is true under τ
+unfoldable pub agree : (ℕ → Bool) → List ℕ → Bool
+agree τ [] = true
+agree τ (k ∷ a) = lval τ k && agree τ a
+
+pub data Res : Type 0 where
+  conflict : Res
+  unit : ℕ → Res
+  many : Res
+
+-- the literals of a clause that the assignment does not make false: none, one, or more
+unfoldable pub only : List ℕ → ℕ → List ℕ → Res
+only a l [] = unit l
+only a l (k ∷ c) = cond (mem (neg k) a) (only a l c) many
+
+unfoldable pub scan : List ℕ → List ℕ → Res
+scan a [] = conflict
+scan a (k ∷ c) = cond (mem (neg k) a) (scan a c) (only a k c)
+
+pub mem-agree : (τ : ℕ → Bool) (l : ℕ) (a : List ℕ) → agree τ a ≡ true → mem l a ≡ true → lval τ l ≡ true
+unfolding mem agree
+mem-agree τ l [] ag h = grind
+mem-agree τ l (k ∷ a) ag h = grind (mem-agree τ l a)
+
+-- a literal whose opposite the assignment holds is false
+pub false-of-mem-neg : (τ : ℕ → Bool) (k : ℕ) (a : List ℕ) → agree τ a ≡ true → mem (neg k) a ≡ true
+    → lval τ k ≡ false
+false-of-mem-neg τ k a ag h = grind (mem-agree τ (neg k) a ag h, lval-neg τ k)
+
+pub only-unit : (τ : ℕ → Bool) (a : List ℕ) (l : ℕ) (c : List ℕ) (u : ℕ) → agree τ a ≡ true
+    → only a l c ≡ unit u → (lval τ l || cval τ c) ≡ true → lval τ u ≡ true
+unfolding only cval
+only-unit τ a l [] u ag h t = grind
+only-unit τ a l (k ∷ c) u ag h t = grind (only-unit τ a l c u ag, false-of-mem-neg τ k a ag)
+
+only-not-conflict : (a : List ℕ) (l : ℕ) (c : List ℕ) → only a l c ≡ conflict → ⊥
+unfolding only
+only-not-conflict a l [] h = grind
+only-not-conflict a l (k ∷ c) h = grind (only-not-conflict a l c)
+
+pub scan-conflict : (τ : ℕ → Bool) (a : List ℕ) (c : List ℕ) → agree τ a ≡ true
+    → scan a c ≡ conflict → cval τ c ≡ false
+unfolding scan cval
+scan-conflict τ a [] ag h = refl
+scan-conflict τ a (k ∷ c) ag h = grind (scan-conflict τ a c ag, false-of-mem-neg τ k a ag, only-not-conflict a k c)
+
+pub scan-unit : (τ : ℕ → Bool) (a : List ℕ) (c : List ℕ) (u : ℕ) → agree τ a ≡ true
+    → scan a c ≡ unit u → cval τ c ≡ true → lval τ u ≡ true
+unfolding scan cval
+scan-unit τ a [] u ag h t = grind
+scan-unit τ a (k ∷ c) u ag h t = grind (scan-unit τ a c u ag, false-of-mem-neg τ k a ag, only-unit τ a k c u ag)
+
+-- ---- the clause database: a binary trie keyed by clause number (1 at the root; 2 k and 2 k + 1 below k)
+
+pub data Tree : Type 0 where
+  leaf : Tree
+  node : Option (List ℕ) → Tree → Tree → Tree
+
+unfoldable pub lookup : Tree → ℕ → Option (List ℕ)
+lookup leaf k = none
+lookup (node v l r) k = cond (eqb k 1) v (cond (eqb (k % 2) 0) (lookup l (k / 2)) (lookup r (k / 2)))
+
+-- store v at key k; the first argument bounds the depth (a key below 2 ^ n fits)
+unfoldable pub put : ℕ → Tree → ℕ → Option (List ℕ) → Tree
+put zero t k v = t
+put (suc n) leaf k v =
+    cond (eqb k 1) (node v leaf leaf)
+      (cond (eqb (k % 2) 0) (node none (put n leaf (k / 2) v) leaf) (node none leaf (put n leaf (k / 2) v)))
+put (suc n) (node w l r) k v =
+    cond (eqb k 1) (node v l r)
+      (cond (eqb (k % 2) 0) (node w (put n l (k / 2) v) r) (node w l (put n r (k / 2) v)))
+
+unfoldable pub oval : (ℕ → Bool) → Option (List ℕ) → Bool
+oval τ none = true
+oval τ (some c) = cval τ c
+
+-- every clause in the tree is true under τ
+unfoldable pub alltrue : (ℕ → Bool) → Tree → Bool
+alltrue τ leaf = true
+alltrue τ (node v l r) = oval τ v && alltrue τ l && alltrue τ r
+
+pub lookup-true : (τ : ℕ → Bool) (t : Tree) (k : ℕ) (c : List ℕ) → alltrue τ t ≡ true → lookup t k ≡ some c
+    → cval τ c ≡ true
+unfolding lookup alltrue oval
+lookup-true τ leaf k c at h = grind
+lookup-true τ (node v l r) k c at h = grind (lookup-true τ l (k / 2) c, lookup-true τ r (k / 2) c)
+
+pub put-true : (τ : ℕ → Bool) (n : ℕ) (t : Tree) (k : ℕ) (v : Option (List ℕ)) → alltrue τ t ≡ true
+    → oval τ v ≡ true → alltrue τ (put n t k v) ≡ true
+unfolding put alltrue oval
+put-true τ zero t k v at ov = at
+put-true τ (suc n) leaf k v at ov = grind (put-true τ n leaf (k / 2) v)
+put-true τ (suc n) (node w l r) k v at ov = grind (put-true τ n l (k / 2) v, put-true τ n r (k / 2) v)
+
+-- ---- reverse unit propagation along the hints
+
+unfoldable pub after : Res → List ℕ → (List ℕ → Bool) → Bool
+after conflict a r = true
+after (unit l) a r = r (l ∷ a)
+after many a r = false
+
+unfoldable pub hint : Option (List ℕ) → List ℕ → (List ℕ → Bool) → Bool
+hint none a r = false
+hint (some c) a r = after (scan a c) a r
+
+-- the hints, in turn, each leave one literal (it joins the assignment) or none (a conflict)
+unfoldable pub rup : Tree → List ℕ → List ℕ → Bool
+rup t [] a = false
+rup t (h ∷ hs) a = hint (lookup t h) a (rup t hs)
+
+pub rup-sound : (τ : ℕ → Bool) (t : Tree) (hs : List ℕ) (a : List ℕ) → alltrue τ t ≡ true → agree τ a ≡ true
+    → rup t hs a ≡ true → ⊥
+unfolding rup hint after agree
+rup-sound τ t [] a at ag h = grind
+rup-sound τ t (k ∷ hs) a at ag h =
+    grind (rup-sound τ t hs, lookup-true τ t k, scan-conflict τ a, scan-unit τ a)
+
+unfoldable pub negs : List ℕ → List ℕ
+negs [] = []
+negs (l ∷ c) = neg l ∷ negs c
+
+pub agree-negs : (τ : ℕ → Bool) (c : List ℕ) → cval τ c ≡ false → agree τ (negs c) ≡ true
+unfolding negs agree cval
+agree-negs τ [] h = refl
+agree-negs τ (l ∷ c) h = grind (agree-negs τ c, lval-neg τ l)
+
+-- a clause whose negation propagates to a conflict holds wherever the tree holds
+pub rup-clause : (τ : ℕ → Bool) (t : Tree) (hs : List ℕ) (c : List ℕ) → alltrue τ t ≡ true
+    → rup t hs (negs c) ≡ true → cval τ c ≡ true
+rup-clause τ t hs c at h = grind (rup-sound τ t hs (negs c) at, agree-negs τ c)
+
+-- ---- certificates
+
+-- `add i c hs`: clause number i is c, by unit propagation along the clause numbers hs.
+-- `del ks`: forget the clauses numbered ks.
+pub data Step : Type 0 where
+  add : ℕ → List ℕ → List ℕ → Step
+  del : List ℕ → Step
+
+-- the depth of the trie: clause numbers below 2 ^ 64
+abbrev pub depth : ℕ
+depth = 64
+
+unfoldable pub isnil : List ℕ → Bool
+isnil [] = true
+isnil (l ∷ c) = false
+
+unfoldable pub dels : Tree → List ℕ → Tree
+dels t [] = t
+dels t (k ∷ ks) = dels (put depth t k none) ks
+
+-- the steps, in turn; true once a step adds the empty clause
+unfoldable pub run : Tree → List Step → Bool
+run t [] = false
+run t (add i c hs ∷ s) = cond (rup t hs (negs c)) (cond (isnil c) true (run (put depth t i (some c)) s)) false
+run t (del ks ∷ s) = run (dels t ks) s
+
+pub dels-true : (τ : ℕ → Bool) (t : Tree) (ks : List ℕ) → alltrue τ t ≡ true → alltrue τ (dels t ks) ≡ true
+unfolding dels oval
+dels-true τ t [] at = at
+dels-true τ t (k ∷ ks) at = dels-true τ (put depth t k none) ks (put-true τ depth t k none at refl)
+
+pub run-sound : (τ : ℕ → Bool) (t : Tree) (s : List Step) → alltrue τ t ≡ true → run t s ≡ true → ⊥
+unfolding run isnil oval cval
+run-sound τ t [] at h = grind
+run-sound τ t (add i c hs ∷ s) at h =
+    grind (rup-clause τ t hs c at, run-sound τ (put depth t i (some c)) s, put-true τ depth t i (some c) at)
+run-sound τ t (del ks ∷ s) at h = run-sound τ (dels t ks) s (dels-true τ t ks at) h
+
+-- the formula's clauses get the numbers i, i + 1, ...
+unfoldable pub load : ℕ → Tree → List (List ℕ) → Tree
+load i t [] = t
+load i t (c ∷ f) = load (suc i) (put depth t i (some c)) f
+
+pub load-true : (τ : ℕ → Bool) (i : ℕ) (t : Tree) (f : List (List ℕ)) → alltrue τ t ≡ true → fval τ f ≡ true
+    → alltrue τ (load i t f) ≡ true
+unfolding load fval oval
+load-true τ i t [] at h = at
+load-true τ i t (c ∷ f) at h = grind (load-true τ (suc i) (put depth t i (some c)) f, put-true τ depth t i (some c) at)
+
+-- ---- the theorem: an accepted certificate refutes the formula
+
+-- the formula's clauses are numbered 1, 2, ... in order, as in DIMACS and LRAT
+unfoldable pub check : List (List ℕ) → List Step → Bool
+check f s = run (load 1 leaf f) s
+
+pub check-sound : (f : List (List ℕ)) (s : List Step) → check f s ≡ true → (τ : ℕ → Bool) → fval τ f ≡ false
+unfolding check alltrue
+check-sound f s h τ = grind (run-sound τ (load 1 leaf f) s, load-true τ 1 leaf f)
+
+-- what a proof by `check-sound f s refl` has to unfold
+pub unfolding checker = (check, run, load, dels, isnil, negs, rup, hint, after, put, lookup, scan, only, mem, neg)

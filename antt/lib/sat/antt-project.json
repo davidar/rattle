@@ -1,0 +1,5 @@
+{
+  "name": "sat",
+  "mounts": {"native": "../native", "std": ".."},
+  "native-extensions": ["nat"]
+}

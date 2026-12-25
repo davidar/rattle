@@ -1,0 +1,32 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- CNF formulas. A variable is a number v >= 1; its literals are 2 v (true when v is) and 2 v + 1 (true when v
+-- is false), as in the binary DRAT and LRAT formats. A clause is a list of literals, a formula a list of clauses.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+pub Clause : Type 0
+Clause = List ℕ
+
+-- the opposite literal
+unfoldable pub neg : ℕ → ℕ
+neg l = cond (eqb (l % 2) 0) (l + 1) (l - 1)
+
+-- the value of a literal, a clause, a formula, under an assignment of the variables
+unfoldable pub lval : (ℕ → Bool) → ℕ → Bool
+lval τ l = cond (eqb (l % 2) 0) (τ (l / 2)) (not (τ (l / 2)))
+
+unfoldable pub cval : (ℕ → Bool) → List ℕ → Bool
+cval τ [] = false
+cval τ (l ∷ c) = lval τ l || cval τ c
+
+unfoldable pub fval : (ℕ → Bool) → List (List ℕ) → Bool
+fval τ [] = true
+fval τ (c ∷ f) = cval τ c && fval τ f
+
+pub lval-neg : (τ : ℕ → Bool) (l : ℕ) → lval τ (neg l) ≡ not (lval τ l)
+unfolding lval neg
+lval-neg τ l = grind
