@@ -46,13 +46,13 @@ pub lt-two-pow_self : (n : ℕ) → n < 2 ^ n
 lt-two-pow_self zero = le_refl 1
 lt-two-pow_self (suc n) = omega (lt-two-pow_self n, pow-suc 2 n)
 
-div-two-pow-suc : (n k : ℕ) → n / 2 ^ suc k ≡ n / 2 / 2 ^ k
+pub div-two-pow-suc : (n k : ℕ) → n / 2 ^ suc k ≡ n / 2 / 2 ^ k
 div-two-pow-suc n k = ap (λ x. n / x) (pow-succ' 2 k) ∙ sym (div-div-eq-div-mul n 2 (2 ^ k))
 
-mul-two-pow-suc : (n k : ℕ) → n * 2 ^ suc k ≡ n * 2 ^ k * 2
+pub mul-two-pow-suc : (n k : ℕ) → n * 2 ^ suc k ≡ n * 2 ^ k * 2
 mul-two-pow-suc n k = ap (λ x. n * x) (pow-suc 2 k) ∙ sym (mul_assoc n (2 ^ k) 2)
 
-mod-mul-two : (n c : ℕ) → n % (c * 2) ≡ n / 2 % c * 2 + n % 2
+pub mod-mul-two : (n c : ℕ) → n % (c * 2) ≡ n / 2 % c * 2 + n % 2
 mod-mul-two n zero = omega (mod-zero n, mod-zero (n / 2))
 mod-mul-two n (suc c) =
     let low = n / 2 % suc c * 2 + n % 2 in
@@ -61,7 +61,7 @@ mod-mul-two n (suc c) =
     ∙ add-mul-mod_self_left low (suc c * 2) (n / 2 / suc c)
     ∙ mod-eq_of_lt (omega (mod-lt (n / 2) (zero-lt-suc c)))
 
-mod-two-pow-suc : (n k : ℕ) → n % 2 ^ suc k ≡ n / 2 % 2 ^ k * 2 + n % 2
+pub mod-two-pow-suc : (n k : ℕ) → n % 2 ^ suc k ≡ n / 2 % 2 ^ k * 2 + n % 2
 mod-two-pow-suc n k = ap (λ x. n % x) (pow-suc 2 k) ∙ mod-mul-two n (2 ^ k)
 
 halvings-bounds : (f n : ℕ) → n ≤ f → 0 < n → (2 ^ halvings f n ≤ n) × (n < 2 * 2 ^ halvings f n)

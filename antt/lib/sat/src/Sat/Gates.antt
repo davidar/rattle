@@ -1,0 +1,152 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Gates, and their clauses (Tseitin's encoding). A gate names a fresh variable and says what it equals: a
+-- function of earlier literals, a constant, or one binary digit of an input. An assignment *respects* a list of
+-- gates when each gate's variable has the gate's value under it; then each gate's clauses are true. Any list
+-- whose variables fall, and whose inputs come from below each gate, has an assignment that respects it, built
+-- from the inputs (`ext`). So a refutation of the clauses refutes every input.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌/◌
+from native.Bool use eqb, leb, ltb
+from native.Bits use test_bit
+from std.Bool use Bool, cond, false, not, true, xor, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use refl, ◌≡◌
+from sat.Sat.Cnf use cval, fval, lval, lval-neg, neg
+from sat.Sat.Lrat use Step, check, check-sound
+
+pub data Kind : Type 0 where
+  kand : Kind
+  kor : Kind
+  kxor : Kind
+  kmux : Kind
+  kconst : Bool → Kind
+  kinput : ℕ → ℕ → Kind
+
+-- variable v is: a ∧ b, a ∨ b, a ⊕ b, if a then b else c, a constant, or digit i of input k
+pub record Gate : Type 0 where
+  pub v : ℕ
+  pub kind : Kind
+  pub a : ℕ
+  pub b : ℕ
+  pub c : ℕ
+
+unfoldable pub gv : (ℕ → ℕ) → (ℕ → Bool) → Kind → ℕ → ℕ → ℕ → Bool
+gv xs τ kand a b c = lval τ a && lval τ b
+gv xs τ kor a b c = lval τ a || lval τ b
+gv xs τ kxor a b c = xor (lval τ a) (lval τ b)
+gv xs τ kmux a b c = cond (lval τ a) (lval τ b) (lval τ c)
+gv xs τ (kconst x) a b c = x
+gv xs τ (kinput k i) a b c = test_bit (xs k) i
+
+abbrev pub pos : ℕ → ℕ
+pos v = 2 * v
+
+unfoldable pub gclauses : ℕ → Kind → ℕ → ℕ → ℕ → List (List ℕ)
+gclauses v kand a b c = (neg (pos v) ∷ a ∷ []) ∷ (neg (pos v) ∷ b ∷ []) ∷ (pos v ∷ neg a ∷ neg b ∷ []) ∷ []
+gclauses v kor a b c = (pos v ∷ neg a ∷ []) ∷ (pos v ∷ neg b ∷ []) ∷ (neg (pos v) ∷ a ∷ b ∷ []) ∷ []
+gclauses v kxor a b c =
+    (neg (pos v) ∷ a ∷ b ∷ []) ∷ (neg (pos v) ∷ neg a ∷ neg b ∷ []) ∷ (pos v ∷ neg a ∷ b ∷ []) ∷ (pos v ∷ a ∷ neg b ∷ []) ∷ []
+gclauses v kmux a b c =
+    (neg (pos v) ∷ neg a ∷ b ∷ []) ∷ (neg (pos v) ∷ a ∷ c ∷ []) ∷ (pos v ∷ neg a ∷ neg b ∷ []) ∷ (pos v ∷ a ∷ neg c ∷ []) ∷ []
+gclauses v (kconst x) a b c = cond x ((pos v ∷ []) ∷ []) ((neg (pos v) ∷ []) ∷ [])
+gclauses v (kinput k i) a b c = []
+
+unfoldable pub tseitin : List Gate → List (List ℕ)
+tseitin [] = []
+tseitin (g ∷ gs) = gclauses g.v g.kind g.a g.b g.c ++ tseitin gs
+
+-- τ respects the gates
+unfoldable pub resp : (ℕ → ℕ) → (ℕ → Bool) → List Gate → Bool
+resp xs τ [] = true
+resp xs τ (g ∷ gs) = cond (τ g.v) (gv xs τ g.kind g.a g.b g.c) (not (gv xs τ g.kind g.a g.b g.c)) && resp xs τ gs
+
+pub lval-pos : (τ : ℕ → Bool) (v : ℕ) → lval τ (pos v) ≡ τ v
+unfolding lval
+lval-pos τ v = grind
+
+pub gclauses-true : (xs : ℕ → ℕ) (τ : ℕ → Bool) (v : ℕ) (k : Kind) (a b c : ℕ)
+    → cond (τ v) (gv xs τ k a b c) (not (gv xs τ k a b c)) ≡ true → fval τ (gclauses v k a b c) ≡ true
+unfolding gclauses gv fval cval xor
+gclauses-true xs τ v kand a b c h = grind (lval-pos τ v, lval-neg τ a, lval-neg τ b, lval-neg τ (pos v))
+gclauses-true xs τ v kor a b c h = grind (lval-pos τ v, lval-neg τ a, lval-neg τ b, lval-neg τ (pos v))
+gclauses-true xs τ v kxor a b c h = grind (lval-pos τ v, lval-neg τ a, lval-neg τ b, lval-neg τ (pos v))
+gclauses-true xs τ v kmux a b c h = grind (lval-pos τ v, lval-neg τ a, lval-neg τ b, lval-neg τ c, lval-neg τ (pos v))
+gclauses-true xs τ v (kconst x) a b c h = grind (lval-pos τ v, lval-neg τ (pos v))
+gclauses-true xs τ v (kinput k i) a b c h = refl
+
+pub fval-append : (τ : ℕ → Bool) (f g : List (List ℕ)) → fval τ (f ++ g) ≡ (fval τ f && fval τ g)
+unfolding fval
+fval-append τ [] g = refl
+fval-append τ (c ∷ f) g = grind (fval-append τ f g)
+
+-- an assignment that respects the gates makes their clauses true
+pub tseitin-true : (xs : ℕ → ℕ) (τ : ℕ → Bool) (gs : List Gate) → resp xs τ gs ≡ true → fval τ (tseitin gs) ≡ true
+unfolding tseitin resp fval
+tseitin-true xs τ [] h = refl
+tseitin-true xs τ (g ∷ gs) h =
+    grind (fval-append τ (gclauses g.v g.kind g.a g.b g.c) (tseitin gs), tseitin-true xs τ gs,
+      gclauses-true xs τ g.v g.kind g.a g.b g.c)
+
+-- ---- an assignment that respects the gates
+
+-- each gate's inputs lie below its variable, and the variables fall along the list (newest first)
+unfoldable pub below : ℕ → Kind → ℕ → ℕ → ℕ → Bool
+below v kand a b c = ltb (a / 2) v && ltb (b / 2) v
+below v kor a b c = ltb (a / 2) v && ltb (b / 2) v
+below v kxor a b c = ltb (a / 2) v && ltb (b / 2) v
+below v kmux a b c = ltb (a / 2) v && ltb (b / 2) v && ltb (c / 2) v
+below v (kconst x) a b c = true
+below v (kinput k i) a b c = true
+
+unfoldable pub wf_from : ℕ → List Gate → Bool
+wf_from top [] = true
+wf_from top (g ∷ gs) = ltb g.v top && below g.v g.kind g.a g.b g.c && wf_from g.v gs
+
+-- the assignment that sets each gate's variable, oldest gate first, and every other variable false
+unfoldable pub ext : (ℕ → ℕ) → List Gate → ℕ → Bool
+ext xs [] = λ x. false
+ext xs (g ∷ gs) = λ x. cond (eqb x g.v) (gv xs (ext xs gs) g.kind g.a g.b g.c) (ext xs gs x)
+
+abbrev pub upd : (ℕ → Bool) → ℕ → Bool → ℕ → Bool
+upd τ v y = λ x. cond (eqb x v) y (τ x)
+
+pub lval-upd : (τ : ℕ → Bool) (v : ℕ) (y : Bool) (l : ℕ) → ltb (l / 2) v ≡ true → lval (upd τ v y) l ≡ lval τ l
+unfolding lval
+lval-upd τ v y l h = grind
+
+pub gv-upd : (xs : ℕ → ℕ) (τ : ℕ → Bool) (v : ℕ) (y : Bool) (w : ℕ) (k : Kind) (a b c : ℕ) → below w k a b c ≡ true
+    → leb w v ≡ true → gv xs (upd τ v y) k a b c ≡ gv xs τ k a b c
+unfolding gv below
+gv-upd xs τ v y w kand a b c h le = grind (lval-upd τ v y a, lval-upd τ v y b)
+gv-upd xs τ v y w kor a b c h le = grind (lval-upd τ v y a, lval-upd τ v y b)
+gv-upd xs τ v y w kxor a b c h le = grind (lval-upd τ v y a, lval-upd τ v y b)
+gv-upd xs τ v y w kmux a b c h le = grind (lval-upd τ v y a, lval-upd τ v y b, lval-upd τ v y c)
+gv-upd xs τ v y w (kconst x) a b c h le = refl
+gv-upd xs τ v y w (kinput k i) a b c h le = refl
+
+pub resp-upd : (xs : ℕ → ℕ) (τ : ℕ → Bool) (v : ℕ) (y : Bool) (top : ℕ) (gs : List Gate) → wf_from top gs ≡ true
+    → leb top v ≡ true → resp xs (upd τ v y) gs ≡ resp xs τ gs
+unfolding wf_from resp
+resp-upd xs τ v y top [] h le = refl
+resp-upd xs τ v y top (g ∷ gs) h le =
+    grind (resp-upd xs τ v y g.v gs, gv-upd xs τ v y g.v g.kind g.a g.b g.c)
+
+pub ext-resp : (xs : ℕ → ℕ) (top : ℕ) (gs : List Gate) → wf_from top gs ≡ true → resp xs (ext xs gs) gs ≡ true
+unfolding wf_from resp ext
+ext-resp xs top [] h = refl
+ext-resp xs top (g ∷ gs) h =
+    grind (ext-resp xs g.v gs, resp-upd xs (ext xs gs) g.v (gv xs (ext xs gs) g.kind g.a g.b g.c) g.v gs,
+      gv-upd xs (ext xs gs) g.v (gv xs (ext xs gs) g.kind g.a g.b g.c) g.v g.kind g.a g.b g.c)
+
+-- ---- refuting gates: clauses `extra` over the gates' variables, with the gates' own clauses, have a checked
+-- refutation; then `extra` is false under every assignment that respects the gates, the one built from any
+-- inputs among them
+
+pub refuted : (xs : ℕ → ℕ) (gs : List Gate) (extra : List (List ℕ)) (s : List Step)
+    → check (tseitin gs ++ extra) s ≡ true → (τ : ℕ → Bool) → resp xs τ gs ≡ true → fval τ extra ≡ false
+refuted xs gs extra s h τ r =
+    grind (check-sound (tseitin gs ++ extra) s h τ, fval-append τ (tseitin gs) extra, tseitin-true xs τ gs r)
+
+pub refuted-inputs : (top : ℕ) (gs : List Gate) (extra : List (List ℕ)) (s : List Step) → wf_from top gs ≡ true
+    → check (tseitin gs ++ extra) s ≡ true → (xs : ℕ → ℕ) → fval (ext xs gs) extra ≡ false
+refuted-inputs top gs extra s w h xs = refuted xs gs extra s h (ext xs gs) (ext-resp xs top gs w)

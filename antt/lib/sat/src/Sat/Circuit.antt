@@ -1,0 +1,272 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Word-level circuits (the bit-vector operators of BTOR2), their meaning over the native numbers, and their
+-- blasting into gates, proved: under any assignment that respects the gates, every node's word stands for the
+-- node's value. With the LRAT checker this proves a node constant: `node-one`.
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bits use bit_not, mul-two-pow-bit_or, two-pow-pos
+from native.Nat use mod-eq_of_lt, mod-lt
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use refl, ◌≡◌
+from sat.Sat.Cnf use cval, fval, lval, lval-neg, neg
+from sat.Sat.Gates use ext, ext-resp, gv, kconst, refuted, resp, tseitin, wf_from
+from sat.Sat.Lrat use Step, check
+from sat.Sat.Blast use
+    Out, St, addw, addw-mono, addw-val, append-val, bval, bval-lt, cstw, cstw-mono, cstw-val, dropw, dropw-val,
+    eqlen, eqw, eqw-mono, eqw-val, gate, gate-ok, inw, inw-mono, inw-val, len, ltw, ltw-mono, ltw-val, muxw,
+    muxw-mono, muxw-val, takew, takew-val, wnot, wnot-val, zipg, zipg-and, zipg-mono, zipg-or, zipg-xor
+from sat.Sat.Gates use kand, kor, kxor
+
+-- Nodes refer to earlier nodes by number, from 0. A width w is the number of digits of the result (or of the
+-- operands, for eq and ult, whose result has one digit).
+pub data Node : Type 0 where
+  input : ℕ → ℕ → Node
+  const : ℕ → ℕ → Node
+  bnot : ℕ → ℕ → Node
+  band : ℕ → ℕ → ℕ → Node
+  bor : ℕ → ℕ → ℕ → Node
+  bxor : ℕ → ℕ → ℕ → Node
+  ite : ℕ → ℕ → ℕ → ℕ → Node
+  slice : ℕ → ℕ → ℕ → Node
+  concat : ℕ → ℕ → ℕ → Node
+  eq : ℕ → ℕ → ℕ → Node
+  ult : ℕ → ℕ → ℕ → Node
+  add : ℕ → ℕ → ℕ → Node
+  sub : ℕ → ℕ → ℕ → Node
+
+-- the value of a node, given the values e of the nodes before it and the inputs xs
+-- input w k: input k, w digits; const w v; bnot w a; band/bor/bxor w a b; ite w c a b (if c is not 0);
+-- slice a u l (digits u down to l); concat wb a b (a above b's wb digits); eq/ult w a b; add/sub w a b (mod 2 ^ w)
+unfoldable pub nval : (ℕ → ℕ) → (ℕ → ℕ) → Node → ℕ
+nval xs e (input w k) = xs k % 2 ^ w
+nval xs e (const w v) = v % 2 ^ w
+nval xs e (bnot w a) = bit_not w (e a)
+nval xs e (band w a b) = bit_and (e a) (e b)
+nval xs e (bor w a b) = bit_or (e a) (e b)
+nval xs e (bxor w a b) = bit_xor (e a) (e b)
+nval xs e (ite w c a b) = cond (eqb (e c) 0) (e b) (e a)
+nval xs e (slice a u l) = e a / 2 ^ l % 2 ^ (u + 1 - l)
+nval xs e (concat wb a b) = bit_or (e a * 2 ^ wb) (e b % 2 ^ wb)
+nval xs e (eq w a b) = cond (eqb (e a) (e b)) 1 0
+nval xs e (ult w a b) = cond (ltb (e a) (e b)) 1 0
+nval xs e (add w a b) = (e a + e b) % 2 ^ w
+nval xs e (sub w a b) = (e a + 2 ^ w - e b) % 2 ^ w
+
+abbrev pub set : {A : Type 0} → (ℕ → A) → ℕ → A → ℕ → A
+set f i x = λ j. cond (eqb j i) x (f j)
+
+-- the values of all nodes: node i at i, 0 above
+unfoldable pub evals : (ℕ → ℕ) → ℕ → (ℕ → ℕ) → List Node → ℕ → ℕ
+evals xs i e [] = e
+evals xs i e (nd ∷ ns) = evals xs (suc i) (set e i (nval xs e nd)) ns
+
+unfoldable pub eval : List Node → (ℕ → ℕ) → ℕ → ℕ
+eval ns xs = evals xs 0 (λ j. 0) ns
+
+-- ---- blasting one node, given the words L of the nodes before it
+
+unfoldable pub hd : List ℕ → ℕ
+hd [] = 0
+hd (l ∷ ls) = l
+
+-- what the blaster needs of the widths: checked when it runs, not proved
+unfoldable pub nok : (ℕ → List ℕ) → Node → Bool
+nok L (input w k) = true
+nok L (const w v) = true
+nok L (bnot w a) = eqb (len (L a)) w
+nok L (band w a b) = eqlen (L a) (L b)
+nok L (bor w a b) = eqlen (L a) (L b)
+nok L (bxor w a b) = eqlen (L a) (L b)
+nok L (ite w c a b) = eqb (len (L c)) 1 && eqlen (L a) (L b)
+nok L (slice a u l) = true
+nok L (concat wb a b) = eqb (len (L b)) wb
+nok L (eq w a b) = eqlen (L a) (L b)
+nok L (ult w a b) = eqlen (L a) (L b)
+nok L (add w a b) = eqlen (L a) (L b) && eqb (len (L a)) w
+nok L (sub w a b) = eqlen (L a) (L b) && eqb (len (L a)) w
+
+unfoldable pub nblast : St → (ℕ → List ℕ) → Node → Out (List ℕ)
+nblast s L (input w k) = inw s k 0 w
+nblast s L (const w v) = cstw s w v
+nblast s L (bnot w a) = record { st = s; r = wnot (L a) }
+nblast s L (band w a b) = zipg s kand (L a) (L b)
+nblast s L (bor w a b) = zipg s kor (L a) (L b)
+nblast s L (bxor w a b) = zipg s kxor (L a) (L b)
+nblast s L (ite w c a b) = muxw s (hd (L c)) (L a) (L b)
+nblast s L (slice a u l) = record { st = s; r = takew (u + 1 - l) (dropw l (L a)) }
+nblast s L (concat wb a b) = record { st = s; r = L b ++ L a }
+nblast s L (eq w a b) =
+    let t : Out ℕ = gate s (kconst true) 0 0 0 in
+    let q : Out ℕ = eqw t.st t.r (L a) (L b) in
+    record { st = q.st; r = q.r ∷ [] }
+nblast s L (ult w a b) =
+    let f : Out ℕ = gate s (kconst false) 0 0 0 in
+    let q : Out ℕ = ltw f.st f.r (L a) (L b) in
+    record { st = q.st; r = q.r ∷ [] }
+nblast s L (add w a b) =
+    let f : Out ℕ = gate s (kconst false) 0 0 0 in
+    addw f.st f.r (L a) (L b)
+nblast s L (sub w a b) =
+    let t : Out ℕ = gate s (kconst true) 0 0 0 in
+    addw t.st t.r (L a) (wnot (L b))
+
+pub bval-single : (τ : ℕ → Bool) (ls : List ℕ) → eqb (len ls) 1 ≡ true → bval τ ls ≡ cond (lval τ (hd ls)) 1 0
+unfolding len bval hd
+bval-single τ [] h = grind
+bval-single τ (l ∷ []) h = grind
+bval-single τ (l ∷ k ∷ ls) h = grind
+
+pub eqlen-len : (us vs : List ℕ) → eqlen us vs ≡ true → len us ≡ len vs
+unfolding eqlen len
+eqlen-len [] [] h = refl
+eqlen-len [] (b ∷ vs) h = grind
+eqlen-len (a ∷ us) [] h = grind
+eqlen-len (a ∷ us) (b ∷ vs) h = grind (eqlen-len us vs h)
+
+pub eqlen-wnot : (us vs : List ℕ) → eqlen us vs ≡ true → eqlen us (wnot vs) ≡ true
+unfolding eqlen wnot
+eqlen-wnot [] [] h = refl
+eqlen-wnot [] (b ∷ vs) h = grind
+eqlen-wnot (a ∷ us) [] h = grind
+eqlen-wnot (a ∷ us) (b ∷ vs) h = eqlen-wnot us vs h
+
+pub nblast-mono : (xs : ℕ → ℕ) (τ : ℕ → Bool) (s : St) (L : ℕ → List ℕ) (nd : Node)
+    → resp xs τ (nblast s L nd).st.gs ≡ true → resp xs τ s.gs ≡ true
+unfolding nblast
+nblast-mono xs τ s L (input w k) h = inw-mono xs τ s k 0 w h
+nblast-mono xs τ s L (const w v) h = cstw-mono xs τ s w v h
+nblast-mono xs τ s L (bnot w a) h = h
+nblast-mono xs τ s L (band w a b) h = zipg-mono xs τ s kand (L a) (L b) h
+nblast-mono xs τ s L (bor w a b) h = zipg-mono xs τ s kor (L a) (L b) h
+nblast-mono xs τ s L (bxor w a b) h = zipg-mono xs τ s kxor (L a) (L b) h
+nblast-mono xs τ s L (ite w c a b) h = muxw-mono xs τ s (hd (L c)) (L a) (L b) h
+nblast-mono xs τ s L (slice a u l) h = h
+nblast-mono xs τ s L (concat wb a b) h = h
+nblast-mono xs τ s L (eq w a b) h =
+    let t : Out ℕ = gate s (kconst true) 0 0 0 in
+    (gate-ok xs τ s (kconst true) 0 0 0 (eqw-mono xs τ t.st t.r (L a) (L b) h)).0
+nblast-mono xs τ s L (ult w a b) h =
+    let f : Out ℕ = gate s (kconst false) 0 0 0 in
+    (gate-ok xs τ s (kconst false) 0 0 0 (ltw-mono xs τ f.st f.r (L a) (L b) h)).0
+nblast-mono xs τ s L (add w a b) h =
+    let f : Out ℕ = gate s (kconst false) 0 0 0 in
+    (gate-ok xs τ s (kconst false) 0 0 0 (addw-mono xs τ f.st f.r (L a) (L b) h)).0
+nblast-mono xs τ s L (sub w a b) h =
+    let t : Out ℕ = gate s (kconst true) 0 0 0 in
+    (gate-ok xs τ s (kconst true) 0 0 0 (addw-mono xs τ t.st t.r (L a) (wnot (L b)) h)).0
+
+-- the words L stand for the values e
+pub Rep : (ℕ → Bool) → (ℕ → List ℕ) → (ℕ → ℕ) → Type 0
+Rep τ L e = (j : ℕ) → bval τ (L j) ≡ e j
+
+pub nblast-val : (xs : ℕ → ℕ) (τ : ℕ → Bool) (s : St) (L : ℕ → List ℕ) (e : ℕ → ℕ) (nd : Node) → Rep τ L e
+    → nok L nd ≡ true → resp xs τ (nblast s L nd).st.gs ≡ true → bval τ (nblast s L nd).r ≡ nval xs e nd
+unfolding nblast nok nval Rep bval gv
+nblast-val xs τ s L e (input w k) r ok h = grind (inw-val xs τ s k 0 w h)
+nblast-val xs τ s L e (const w v) r ok h = cstw-val xs τ s w v h
+nblast-val xs τ s L e (bnot w a) r ok h = grind (wnot-val τ (L a), r a)
+nblast-val xs τ s L e (band w a b) r ok h = grind (zipg-and xs τ s (L a) (L b) h, r a, r b)
+nblast-val xs τ s L e (bor w a b) r ok h = grind (zipg-or xs τ s (L a) (L b) ok h, r a, r b)
+nblast-val xs τ s L e (bxor w a b) r ok h = grind (zipg-xor xs τ s (L a) (L b) ok h, r a, r b)
+nblast-val xs τ s L e (ite w c a b) r ok h =
+    grind (muxw-val xs τ s (hd (L c)) (L a) (L b), bval-single τ (L c), r a, r b, r c)
+nblast-val xs τ s L e (slice a u l) r ok h =
+    grind (takew-val τ (u + 1 - l) (dropw l (L a)), dropw-val τ l (L a), r a)
+nblast-val xs τ s L e (concat wb a b) r ok h =
+    grind (append-val τ (L b) (L a), r a, r b, bval-lt τ (L b), mod-eq_of_lt (bval-lt τ (L b)),
+      mul-two-pow-bit_or wb (e a) (e b % 2 ^ wb) (mod-lt (e b) (two-pow-pos wb)))
+nblast-val xs τ s L e (eq w a b) r ok h =
+    let t : Out ℕ = gate s (kconst true) 0 0 0 in
+    grind (eqw-val xs τ t.st t.r (L a) (L b) ok h, (gate-ok xs τ s (kconst true) 0 0 0 (eqw-mono xs τ t.st t.r (L a) (L b) h)).1,
+      r a, r b)
+nblast-val xs τ s L e (ult w a b) r ok h =
+    let f : Out ℕ = gate s (kconst false) 0 0 0 in
+    grind (ltw-val xs τ f.st f.r (L a) (L b) ok h, (gate-ok xs τ s (kconst false) 0 0 0 (ltw-mono xs τ f.st f.r (L a) (L b) h)).1,
+      r a, r b)
+nblast-val xs τ s L e (add w a b) r ok h =
+    let f : Out ℕ = gate s (kconst false) 0 0 0 in
+    grind (addw-val xs τ f.st f.r (L a) (L b) (grind) h,
+      (gate-ok xs τ s (kconst false) 0 0 0 (addw-mono xs τ f.st f.r (L a) (L b) h)).1, r a, r b)
+nblast-val xs τ s L e (sub w a b) r ok h =
+    let t : Out ℕ = gate s (kconst true) 0 0 0 in
+    let el : eqlen (L a) (L b) ≡ true = grind in
+    grind (addw-val xs τ t.st t.r (L a) (wnot (L b)) (eqlen-wnot (L a) (L b) el) h,
+      (gate-ok xs τ s (kconst true) 0 0 0 (addw-mono xs τ t.st t.r (L a) (wnot (L b)) h)).1, r a, r b,
+      wnot-val τ (L b), eqlen-len (L a) (L b) el, bval-lt τ (L b), mod-eq_of_lt (bval-lt τ (L b)))
+
+-- ---- blasting a circuit
+
+pub record Blasted : Type 0 where
+  pub st : St
+  pub L : ℕ → List ℕ
+  pub ok : Bool
+
+unfoldable pub blasts : St → ℕ → (ℕ → List ℕ) → Bool → List Node → Blasted
+blasts s i L ok [] = record { st = s; L = L; ok = ok }
+blasts s i L ok (nd ∷ ns) =
+    let o : Out (List ℕ) = nblast s L nd in
+    blasts o.st (suc i) (set L i o.r) (ok && nok L nd) ns
+
+pub blasts-mono : (xs : ℕ → ℕ) (τ : ℕ → Bool) (s : St) (i : ℕ) (L : ℕ → List ℕ) (ok : Bool) (ns : List Node)
+    → resp xs τ (blasts s i L ok ns).st.gs ≡ true → resp xs τ s.gs ≡ true
+unfolding blasts
+blasts-mono xs τ s i L ok [] h = h
+blasts-mono xs τ s i L ok (nd ∷ ns) h =
+    nblast-mono xs τ s L nd (blasts-mono xs τ (nblast s L nd).st (suc i) (set L i (nblast s L nd).r) (ok && nok L nd) ns h)
+
+pub blasts-ok : (s : St) (i : ℕ) (L : ℕ → List ℕ) (ok : Bool) (ns : List Node) → (blasts s i L ok ns).ok ≡ true
+    → ok ≡ true
+unfolding blasts
+blasts-ok s i L ok [] h = h
+blasts-ok s i L ok (nd ∷ ns) h = grind (blasts-ok (nblast s L nd).st (suc i) (set L i (nblast s L nd).r) (ok && nok L nd) ns h)
+
+pub blasts-val : (xs : ℕ → ℕ) (τ : ℕ → Bool) (s : St) (i : ℕ) (L : ℕ → List ℕ) (e : ℕ → ℕ) (ok : Bool)
+    (ns : List Node) → Rep τ L e → (blasts s i L ok ns).ok ≡ true → resp xs τ (blasts s i L ok ns).st.gs ≡ true
+    → Rep τ (blasts s i L ok ns).L (evals xs i e ns)
+unfolding blasts evals
+blasts-val xs τ s i L e ok [] r k h = r
+blasts-val xs τ s i L e ok (nd ∷ ns) r k h =
+    let o : Out (List ℕ) = nblast s L nd in
+    let ok2 : Bool = ok && nok L nd in
+    let ho = blasts-mono xs τ o.st (suc i) (set L i o.r) ok2 ns h in
+    let k2 = blasts-ok o.st (suc i) (set L i o.r) ok2 ns k in
+    let v = nblast-val xs τ s L e nd r (grind) ho in
+    let r2 : Rep τ (set L i o.r) (set e i (nval xs e nd)) = unfold Rep in λ j. grind (r j) in
+    blasts-val xs τ o.st (suc i) (set L i o.r) (set e i (nval xs e nd)) ok2 ns r2 k h
+
+-- the circuit's gates: variable 1 is the first
+unfoldable pub blast : List Node → Blasted
+blast ns = blasts (record { n = 1; gs = [] }) 0 (λ j. []) true ns
+
+pub blast-val : (xs : ℕ → ℕ) (τ : ℕ → Bool) (ns : List Node) → (blast ns).ok ≡ true
+    → resp xs τ (blast ns).st.gs ≡ true → (j : ℕ) → bval τ ((blast ns).L j) ≡ eval ns xs j
+unfolding blast eval Rep bval
+blast-val xs τ ns k h j = blasts-val xs τ (record { n = 1; gs = [] }) 0 (λ j. []) (λ j. 0) true ns (λ j. refl) k h j
+
+-- ---- the theorem: a node is 1 for all inputs, by a refutation of its being 0
+
+-- the gates' clauses, then the one clause that node p's digit is false
+unfoldable pub goal : List Node → ℕ → List (List ℕ)
+goal ns p = tseitin (blast ns).st.gs ++ ((neg (hd ((blast ns).L p)) ∷ []) ∷ [])
+
+-- the checks that the blaster's run must pass, by computation
+unfoldable pub ready : List Node → ℕ → Bool
+ready ns p = (blast ns).ok && eqb (len ((blast ns).L p)) 1 && wf_from (blast ns).st.n (blast ns).st.gs
+
+pub node-one : (ns : List Node) (p : ℕ) (s : List Step) → ready ns p ≡ true → check (goal ns p) s ≡ true
+    → (xs : ℕ → ℕ) → eval ns xs p ≡ 1
+unfolding ready goal fval cval
+node-one ns p s rd h xs =
+    let b : Blasted = blast ns in
+    let τ : ℕ → Bool = ext xs b.st.gs in
+    let rs = ext-resp xs b.st.n b.st.gs (grind) in
+    let no = refuted xs b.st.gs ((neg (hd (b.L p)) ∷ []) ∷ []) s h τ rs in
+    grind (no, lval-neg τ (hd (b.L p)), blast-val xs τ ns (grind) rs p, bval-single τ (b.L p) (grind))
+
+-- what a proof by `node-one ns p s refl refl` has to unfold, beyond the checker
+pub unfolding blaster = (ready, goal, blast, blasts, nblast, nok, hd, sat.Sat.Gates.tseitin, sat.Sat.Gates.gclauses,
+    sat.Sat.Gates.wf_from, sat.Sat.Gates.below, sat.Sat.Blast.gate, sat.Sat.Blast.len, sat.Sat.Blast.eqlen,
+    sat.Sat.Blast.inw, sat.Sat.Blast.cstw, sat.Sat.Blast.wnot, sat.Sat.Blast.zipg, sat.Sat.Blast.muxw,
+    sat.Sat.Blast.takew, sat.Sat.Blast.dropw, sat.Sat.Blast.eqw, sat.Sat.Blast.ltw, sat.Sat.Blast.addw, sat.Sat.Cnf.neg)

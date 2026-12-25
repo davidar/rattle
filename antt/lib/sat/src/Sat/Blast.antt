@@ -1,0 +1,345 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Bit-blasting: a word is a list of literals, lowest digit first, and the number it stands for under an
+-- assignment is `bval`. Each operation below adds gates and returns the word of its result; its lemma says that
+-- under any assignment that respects the gates, the result stands for the operation applied to the arguments.
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from native.Bits use bit_and-zero, bit_and_step, bit_not, bit_or_step, bit_xor_step, div-two-pow-suc, mod-two-pow-suc, test_bit, zero-bit_and
+from native.Nat use div-div-eq-div-mul, mod-eq_of_lt, pow-suc, pow-succ', zero-div, zero-mod
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, xor, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use refl, ◌≡◌
+from sat.Sat.Cnf use lval, lval-neg, neg
+from sat.Sat.Gates use Gate, Kind, gv, kand, kconst, kinput, kmux, kor, kxor, lval-pos, pos, resp
+
+unfoldable pub bval : (ℕ → Bool) → List ℕ → ℕ
+bval τ [] = 0
+bval τ (l ∷ ls) = cond (lval τ l) 1 0 + 2 * bval τ ls
+
+pub record St : Type 0 where
+  pub n : ℕ
+  pub gs : List Gate
+
+pub record Out (A : Type 0) : Type 0 where
+  pub st : St
+  pub r : A
+
+-- a new variable, defined by a gate
+unfoldable pub gate : St → Kind → ℕ → ℕ → ℕ → Out ℕ
+gate s k a b c = record { st = record { n = s.n + 1; gs = record { v = s.n; kind = k; a = a; b = b; c = c } ∷ s.gs }; r = pos s.n }
+
+pub gate-ok : (xs : ℕ → ℕ) (τ : ℕ → Bool) (s : St) (k : Kind) (a b c : ℕ) → resp xs τ (gate s k a b c).st.gs ≡ true
+    → (resp xs τ s.gs ≡ true) × (lval τ (gate s k a b c).r ≡ gv xs τ k a b c)
+unfolding gate resp
+gate-ok xs τ s k a b c h = (grind, grind (lval-pos τ s.n))
+
+-- a gate of kind k at each digit
+unfoldable pub zipg : St → Kind → List ℕ → List ℕ → Out (List ℕ)
+zipg s k [] vs = record { st = s; r = [] }
+zipg s k (a ∷ us) [] = record { st = s; r = [] }
+zipg s k (a ∷ us) (b ∷ vs) =
+    let p : Out ℕ = gate s k a b 0 in
+    let q : Out (List ℕ) = zipg p.st k us vs in
+    record { st = q.st; r = p.r ∷ q.r }
+
+pub zipg-mono : (xs : ℕ → ℕ) (τ : ℕ → Bool) (s : St) (k : Kind) (us vs : List ℕ)
+    → resp xs τ (zipg s k us vs).st.gs ≡ true → resp xs τ s.gs ≡ true
+unfolding zipg
+zipg-mono xs τ s k [] vs h = h
+zipg-mono xs τ s k (a ∷ us) [] h = h
+zipg-mono xs τ s k (a ∷ us) (b ∷ vs) h =
+    (gate-ok xs τ s k a b 0 (zipg-mono xs τ (gate s k a b 0).st k us vs h)).0
+
+pub zipg-and : (xs : ℕ → ℕ) (τ : ℕ → Bool) (s : St) (us vs : List ℕ)
+    → resp xs τ (zipg s kand us vs).st.gs ≡ true → bval τ (zipg s kand us vs).r ≡ bit_and (bval τ us) (bval τ vs)
+unfolding zipg bval gv
+zipg-and xs τ s [] vs h = grind (zero-bit_and (bval τ vs))
+zipg-and xs τ s (a ∷ us) [] h = grind (bit_and-zero (bval τ (a ∷ us)))
+zipg-and xs τ s (a ∷ us) (b ∷ vs) h =
+    let g = gate-ok xs τ s kand a b 0 (zipg-mono xs τ (gate s kand a b 0).st kand us vs h) in
+    let ih = zipg-and xs τ (gate s kand a b 0).st us vs h in
+    grind (g.1, ih, bit_and_step (bval τ (a ∷ us)) (bval τ (b ∷ vs)))
+
+unfoldable pub eqlen : List ℕ → List ℕ → Bool
+eqlen [] [] = true
+eqlen [] (b ∷ vs) = false
+eqlen (a ∷ us) [] = false
+eqlen (a ∷ us) (b ∷ vs) = eqlen us vs
+
+pub zipg-or : (xs : ℕ → ℕ) (τ : ℕ → Bool) (s : St) (us vs : List ℕ) → eqlen us vs ≡ true
+    → resp xs τ (zipg s kor us vs).st.gs ≡ true → bval τ (zipg s kor us vs).r ≡ bit_or (bval τ us) (bval τ vs)
+unfolding zipg bval gv eqlen
+zipg-or xs τ s [] [] e h = refl
+zipg-or xs τ s [] (b ∷ vs) e h = grind
+zipg-or xs τ s (a ∷ us) [] e h = grind
+zipg-or xs τ s (a ∷ us) (b ∷ vs) e h =
+    let g = gate-ok xs τ s kor a b 0 (zipg-mono xs τ (gate s kor a b 0).st kor us vs h) in
+    let ih = zipg-or xs τ (gate s kor a b 0).st us vs e h in
+    grind (g.1, ih, bit_or_step (bval τ (a ∷ us)) (bval τ (b ∷ vs)))
+
+pub zipg-xor : (xs : ℕ → ℕ) (τ : ℕ → Bool) (s : St) (us vs : List ℕ) → eqlen us vs ≡ true
+    → resp xs τ (zipg s kxor us vs).st.gs ≡ true → bval τ (zipg s kxor us vs).r ≡ bit_xor (bval τ us) (bval τ vs)
+unfolding zipg bval gv eqlen xor
+zipg-xor xs τ s [] [] e h = refl
+zipg-xor xs τ s [] (b ∷ vs) e h = grind
+zipg-xor xs τ s (a ∷ us) [] e h = grind
+zipg-xor xs τ s (a ∷ us) (b ∷ vs) e h =
+    let g = gate-ok xs τ s kxor a b 0 (zipg-mono xs τ (gate s kxor a b 0).st kxor us vs h) in
+    let ih = zipg-xor xs τ (gate s kxor a b 0).st us vs e h in
+    grind (g.1, ih, bit_xor_step (bval τ (a ∷ us)) (bval τ (b ∷ vs)))
+
+unfoldable pub len : List ℕ → ℕ
+len [] = 0
+len (l ∷ ls) = suc (len ls)
+
+pub bval-lt : (τ : ℕ → Bool) (ls : List ℕ) → bval τ ls < 2 ^ len ls
+unfolding bval len
+bval-lt τ [] = omega
+bval-lt τ (l ∷ ls) = grind (bval-lt τ ls, pow-succ' 2 (len ls))
+
+-- ---- not: no gates, each literal turned over
+
+unfoldable pub wnot : List ℕ → List ℕ
+wnot [] = []
+wnot (l ∷ ls) = neg l ∷ wnot ls
+
+pub len-wnot : (ls : List ℕ) → len (wnot ls) ≡ len ls
+unfolding len wnot
+len-wnot [] = refl
+len-wnot (l ∷ ls) = grind (len-wnot ls)
+
+pub wnot-val : (τ : ℕ → Bool) (ls : List ℕ) → bval τ (wnot ls) ≡ bit_not (len ls) (bval τ ls)
+unfolding bval len wnot
+wnot-val τ [] = refl
+wnot-val τ (l ∷ ls) =
+    grind (wnot-val τ ls, lval-neg τ l, pow-succ' 2 (len ls), bval-lt τ ls, bval-lt τ (l ∷ ls),
+      mod-eq_of_lt (bval-lt τ ls), mod-eq_of_lt (bval-lt τ (l ∷ ls)))
+
+-- ---- if c then us else vs, at each digit
+
+unfoldable pub muxw : St → ℕ → List ℕ → List ℕ → Out (List ℕ)
+muxw s c [] vs = record { st = s; r = [] }
+muxw s c (a ∷ us) [] = record { st = s; r = [] }
+muxw s c (a ∷ us) (b ∷ vs) =
+    let p : Out ℕ = gate s kmux c a b in
+    let q : Out (List ℕ) = muxw p.st c us vs in
+    record { st = q.st; r = p.r ∷ q.r }
+
+pub muxw-mono : (xs : ℕ → ℕ) (τ : ℕ → Bool) (s : St) (c : ℕ) (us vs : List ℕ)
+    → resp xs τ (muxw s c us vs).st.gs ≡ true → resp xs τ s.gs ≡ true
+unfolding muxw
+muxw-mono xs τ s c [] vs h = h
+muxw-mono xs τ s c (a ∷ us) [] h = h
+muxw-mono xs τ s c (a ∷ us) (b ∷ vs) h =
+    (gate-ok xs τ s kmux c a b (muxw-mono xs τ (gate s kmux c a b).st c us vs h)).0
+
+pub muxw-val : (xs : ℕ → ℕ) (τ : ℕ → Bool) (s : St) (c : ℕ) (us vs : List ℕ) → eqlen us vs ≡ true
+    → resp xs τ (muxw s c us vs).st.gs ≡ true → bval τ (muxw s c us vs).r ≡ cond (lval τ c) (bval τ us) (bval τ vs)
+unfolding muxw bval gv eqlen
+muxw-val xs τ s c [] [] e h = grind
+muxw-val xs τ s c [] (b ∷ vs) e h = grind
+muxw-val xs τ s c (a ∷ us) [] e h = grind
+muxw-val xs τ s c (a ∷ us) (b ∷ vs) e h =
+    let g = gate-ok xs τ s kmux c a b (muxw-mono xs τ (gate s kmux c a b).st c us vs h) in
+    let ih = muxw-val xs τ (gate s kmux c a b).st c us vs e h in
+    grind (g.1, ih)
+
+-- ---- addition: a ripple of full adders; c is the carry in, the carry out is dropped
+
+unfoldable pub addw : St → ℕ → List ℕ → List ℕ → Out (List ℕ)
+addw s c [] vs = record { st = s; r = [] }
+addw s c (a ∷ us) [] = record { st = s; r = [] }
+addw s c (a ∷ us) (b ∷ vs) =
+    let x : Out ℕ = gate s kxor a b 0 in
+    let y : Out ℕ = gate x.st kxor x.r c 0 in
+    let z : Out ℕ = gate y.st kmux x.r c a in
+    let q : Out (List ℕ) = addw z.st z.r us vs in
+    record { st = q.st; r = y.r ∷ q.r }
+
+pub addw-mono : (xs : ℕ → ℕ) (τ : ℕ → Bool) (s : St) (c : ℕ) (us vs : List ℕ)
+    → resp xs τ (addw s c us vs).st.gs ≡ true → resp xs τ s.gs ≡ true
+unfolding addw
+addw-mono xs τ s c [] vs h = h
+addw-mono xs τ s c (a ∷ us) [] h = h
+addw-mono xs τ s c (a ∷ us) (b ∷ vs) h =
+    let x : Out ℕ = gate s kxor a b 0 in
+    let y : Out ℕ = gate x.st kxor x.r c 0 in
+    let z : Out ℕ = gate y.st kmux x.r c a in
+    let hz = addw-mono xs τ z.st z.r us vs h in
+    let hy = (gate-ok xs τ y.st kmux x.r c a hz).0 in
+    let hx = (gate-ok xs τ x.st kxor x.r c 0 hy).0 in
+    (gate-ok xs τ s kxor a b 0 hx).0
+
+pub addw-val : (xs : ℕ → ℕ) (τ : ℕ → Bool) (s : St) (c : ℕ) (us vs : List ℕ) → eqlen us vs ≡ true
+    → resp xs τ (addw s c us vs).st.gs ≡ true
+    → bval τ (addw s c us vs).r ≡ (bval τ us + bval τ vs + cond (lval τ c) 1 0) % 2 ^ len us
+unfolding addw bval gv eqlen len xor
+addw-val xs τ s c [] [] e h = grind
+addw-val xs τ s c [] (b ∷ vs) e h = grind
+addw-val xs τ s c (a ∷ us) [] e h = grind
+addw-val xs τ s c (a ∷ us) (b ∷ vs) e h =
+    let x : Out ℕ = gate s kxor a b 0 in
+    let y : Out ℕ = gate x.st kxor x.r c 0 in
+    let z : Out ℕ = gate y.st kmux x.r c a in
+    let hz = addw-mono xs τ z.st z.r us vs h in
+    let gz = gate-ok xs τ y.st kmux x.r c a hz in
+    let gy = gate-ok xs τ x.st kxor x.r c 0 gz.0 in
+    let gx = gate-ok xs τ s kxor a b 0 gy.0 in
+    let ih = addw-val xs τ z.st z.r us vs e h in
+    let sum = bval τ (a ∷ us) + bval τ (b ∷ vs) + cond (lval τ c) 1 0 in
+    grind (gx.1, gy.1, gz.1, ih, mod-two-pow-suc sum (len us))
+
+-- ---- equality: acc and each pair of digits alike
+
+unfoldable pub eqw : St → ℕ → List ℕ → List ℕ → Out ℕ
+eqw s acc [] vs = record { st = s; r = acc }
+eqw s acc (a ∷ us) [] = record { st = s; r = acc }
+eqw s acc (a ∷ us) (b ∷ vs) =
+    let x : Out ℕ = gate s kxor a b 0 in
+    let y : Out ℕ = gate x.st kand (neg x.r) acc 0 in
+    eqw y.st y.r us vs
+
+pub eqw-mono : (xs : ℕ → ℕ) (τ : ℕ → Bool) (s : St) (acc : ℕ) (us vs : List ℕ)
+    → resp xs τ (eqw s acc us vs).st.gs ≡ true → resp xs τ s.gs ≡ true
+unfolding eqw
+eqw-mono xs τ s acc [] vs h = h
+eqw-mono xs τ s acc (a ∷ us) [] h = h
+eqw-mono xs τ s acc (a ∷ us) (b ∷ vs) h =
+    let x : Out ℕ = gate s kxor a b 0 in
+    let y : Out ℕ = gate x.st kand (neg x.r) acc 0 in
+    let hy = eqw-mono xs τ y.st y.r us vs h in
+    (gate-ok xs τ s kxor a b 0 (gate-ok xs τ x.st kand (neg x.r) acc 0 hy).0).0
+
+pub eqw-val : (xs : ℕ → ℕ) (τ : ℕ → Bool) (s : St) (acc : ℕ) (us vs : List ℕ) → eqlen us vs ≡ true
+    → resp xs τ (eqw s acc us vs).st.gs ≡ true
+    → lval τ (eqw s acc us vs).r ≡ (eqb (bval τ us) (bval τ vs) && lval τ acc)
+unfolding eqw bval gv eqlen xor
+eqw-val xs τ s acc [] [] e h = grind
+eqw-val xs τ s acc [] (b ∷ vs) e h = grind
+eqw-val xs τ s acc (a ∷ us) [] e h = grind
+eqw-val xs τ s acc (a ∷ us) (b ∷ vs) e h =
+    let x : Out ℕ = gate s kxor a b 0 in
+    let y : Out ℕ = gate x.st kand (neg x.r) acc 0 in
+    let hy = eqw-mono xs τ y.st y.r us vs h in
+    let gy = gate-ok xs τ x.st kand (neg x.r) acc 0 hy in
+    let gx = gate-ok xs τ s kxor a b 0 gy.0 in
+    let ih = eqw-val xs τ y.st y.r us vs e h in
+    grind (gx.1, gy.1, ih, lval-neg τ x.r)
+
+-- ---- unsigned less-than, lowest digit first: acc says the digits below are less
+
+unfoldable pub ltw : St → ℕ → List ℕ → List ℕ → Out ℕ
+ltw s acc [] vs = record { st = s; r = acc }
+ltw s acc (a ∷ us) [] = record { st = s; r = acc }
+ltw s acc (a ∷ us) (b ∷ vs) =
+    let x : Out ℕ = gate s kxor a b 0 in
+    let y : Out ℕ = gate x.st kmux x.r b acc in
+    ltw y.st y.r us vs
+
+pub ltw-mono : (xs : ℕ → ℕ) (τ : ℕ → Bool) (s : St) (acc : ℕ) (us vs : List ℕ)
+    → resp xs τ (ltw s acc us vs).st.gs ≡ true → resp xs τ s.gs ≡ true
+unfolding ltw
+ltw-mono xs τ s acc [] vs h = h
+ltw-mono xs τ s acc (a ∷ us) [] h = h
+ltw-mono xs τ s acc (a ∷ us) (b ∷ vs) h =
+    let x : Out ℕ = gate s kxor a b 0 in
+    let y : Out ℕ = gate x.st kmux x.r b acc in
+    let hy = ltw-mono xs τ y.st y.r us vs h in
+    (gate-ok xs τ s kxor a b 0 (gate-ok xs τ x.st kmux x.r b acc hy).0).0
+
+pub ltw-val : (xs : ℕ → ℕ) (τ : ℕ → Bool) (s : St) (acc : ℕ) (us vs : List ℕ) → eqlen us vs ≡ true
+    → resp xs τ (ltw s acc us vs).st.gs ≡ true
+    → lval τ (ltw s acc us vs).r ≡ cond (eqb (bval τ us) (bval τ vs)) (lval τ acc) (ltb (bval τ us) (bval τ vs))
+unfolding ltw bval gv eqlen xor
+ltw-val xs τ s acc [] [] e h = grind
+ltw-val xs τ s acc [] (b ∷ vs) e h = grind
+ltw-val xs τ s acc (a ∷ us) [] e h = grind
+ltw-val xs τ s acc (a ∷ us) (b ∷ vs) e h =
+    let x : Out ℕ = gate s kxor a b 0 in
+    let y : Out ℕ = gate x.st kmux x.r b acc in
+    let hy = ltw-mono xs τ y.st y.r us vs h in
+    let gy = gate-ok xs τ x.st kmux x.r b acc hy in
+    let gx = gate-ok xs τ s kxor a b 0 gy.0 in
+    let ih = ltw-val xs τ y.st y.r us vs e h in
+    grind (gx.1, gy.1, ih)
+
+-- ---- digits: slices and concatenation, no gates
+
+unfoldable pub dropw : ℕ → List ℕ → List ℕ
+dropw zero ls = ls
+dropw (suc n) [] = []
+dropw (suc n) (l ∷ ls) = dropw n ls
+
+unfoldable pub takew : ℕ → List ℕ → List ℕ
+takew zero ls = []
+takew (suc n) [] = []
+takew (suc n) (l ∷ ls) = l ∷ takew n ls
+
+pub dropw-val : (τ : ℕ → Bool) (n : ℕ) (ls : List ℕ) → bval τ (dropw n ls) ≡ bval τ ls / 2 ^ n
+unfolding dropw bval
+dropw-val τ zero ls = omega
+dropw-val τ (suc n) [] = grind (zero-div (2 ^ suc n))
+dropw-val τ (suc n) (l ∷ ls) = grind (dropw-val τ n ls, div-two-pow-suc (bval τ (l ∷ ls)) n)
+
+pub takew-val : (τ : ℕ → Bool) (n : ℕ) (ls : List ℕ) → bval τ (takew n ls) ≡ bval τ ls % 2 ^ n
+unfolding takew bval
+takew-val τ zero ls = omega
+takew-val τ (suc n) [] = grind (zero-mod (2 ^ suc n))
+takew-val τ (suc n) (l ∷ ls) = grind (takew-val τ n ls, mod-two-pow-suc (bval τ (l ∷ ls)) n)
+
+pub append-val : (τ : ℕ → Bool) (us vs : List ℕ) → bval τ (us ++ vs) ≡ bval τ us + 2 ^ len us * bval τ vs
+unfolding bval len
+append-val τ [] vs = omega
+append-val τ (l ∷ us) vs = grind (append-val τ us vs, pow-succ' 2 (len us))
+
+-- ---- constants and inputs
+
+-- the low w digits of v
+unfoldable pub cstw : St → ℕ → ℕ → Out (List ℕ)
+cstw s zero v = record { st = s; r = [] }
+cstw s (suc w) v =
+    let p : Out ℕ = gate s (kconst (eqb (v % 2) 1)) 0 0 0 in
+    let q : Out (List ℕ) = cstw p.st w (v / 2) in
+    record { st = q.st; r = p.r ∷ q.r }
+
+pub cstw-mono : (xs : ℕ → ℕ) (τ : ℕ → Bool) (s : St) (w v : ℕ) → resp xs τ (cstw s w v).st.gs ≡ true
+    → resp xs τ s.gs ≡ true
+unfolding cstw
+cstw-mono xs τ s zero v h = h
+cstw-mono xs τ s (suc w) v h =
+    let k : Kind = kconst (eqb (v % 2) 1) in
+    (gate-ok xs τ s k 0 0 0 (cstw-mono xs τ (gate s k 0 0 0).st w (v / 2) h)).0
+
+pub cstw-val : (xs : ℕ → ℕ) (τ : ℕ → Bool) (s : St) (w v : ℕ) → resp xs τ (cstw s w v).st.gs ≡ true
+    → bval τ (cstw s w v).r ≡ v % 2 ^ w
+unfolding cstw bval gv
+cstw-val xs τ s zero v h = omega
+cstw-val xs τ s (suc w) v h =
+    let k : Kind = kconst (eqb (v % 2) 1) in
+    let g = gate-ok xs τ s k 0 0 0 (cstw-mono xs τ (gate s k 0 0 0).st w (v / 2) h) in
+    grind (g.1, cstw-val xs τ (gate s k 0 0 0).st w (v / 2) h, mod-two-pow-suc v w)
+
+-- w digits of input k, from digit i up
+unfoldable pub inw : St → ℕ → ℕ → ℕ → Out (List ℕ)
+inw s k i zero = record { st = s; r = [] }
+inw s k i (suc w) =
+    let p : Out ℕ = gate s (kinput k i) 0 0 0 in
+    let q : Out (List ℕ) = inw p.st k (suc i) w in
+    record { st = q.st; r = p.r ∷ q.r }
+
+pub inw-mono : (xs : ℕ → ℕ) (τ : ℕ → Bool) (s : St) (k i w : ℕ) → resp xs τ (inw s k i w).st.gs ≡ true
+    → resp xs τ s.gs ≡ true
+unfolding inw
+inw-mono xs τ s k i zero h = h
+inw-mono xs τ s k i (suc w) h =
+    (gate-ok xs τ s (kinput k i) 0 0 0 (inw-mono xs τ (gate s (kinput k i) 0 0 0).st k (suc i) w h)).0
+
+pub inw-val : (xs : ℕ → ℕ) (τ : ℕ → Bool) (s : St) (k i w : ℕ) → resp xs τ (inw s k i w).st.gs ≡ true
+    → bval τ (inw s k i w).r ≡ xs k / 2 ^ i % 2 ^ w
+unfolding inw bval gv test_bit
+inw-val xs τ s k i zero h = omega
+inw-val xs τ s k i (suc w) h =
+    let g = gate-ok xs τ s (kinput k i) 0 0 0 (inw-mono xs τ (gate s (kinput k i) 0 0 0).st k (suc i) w h) in
+    grind (g.1, inw-val xs τ (gate s (kinput k i) 0 0 0).st k (suc i) w h, mod-two-pow-suc (xs k / 2 ^ i) w,
+      div-div-eq-div-mul (xs k) (2 ^ i) 2, pow-suc 2 i)
