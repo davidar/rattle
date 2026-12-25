@@ -1,0 +1,498 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Sequential circuits and k-induction, proved. A system is a word-level circuit (sat.Sat.Circuit) read as one clock
+-- step: some of its inputs are registers, whose value after the step is a node of the circuit and whose value at
+-- time 0 is given (or free); a constraint node restricts the steps taken; a property node is to hold in every
+-- state reached. `unroll` copies the step m times, each copy's registers read from the copy before, and its lemma
+-- says the copies compute what m applications of the step compute. Each case of a k-induction is then one checked
+-- refutation of an unrolled circuit, and `kinduct-sound` turns the refutations into the invariant.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌, ◌^◌
+from native.Nat use mul-le-mul_right, suc-mul, add-mul-div_right, add-mul-mod_self_right, div-eq_of_lt, mod-eq_of_lt, mod-one
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use refl, subst, ◌≡◌
+from sat.Sat.Cnf use cval, fval, lval-neg, neg
+from sat.Sat.Gates use ext, ext-resp, fval-append, refuted, tseitin
+from sat.Sat.Lrat use Step, check
+from sat.Sat.Blast use len
+from sat.Sat.Circuit use
+    Blasted, Node, add, band, blast, blast-val, bnot, bor, bval-single, bxor, concat, const, eq, eval, evals, hd, input,
+    ite, nval, ready, set, slice, sub, ult
+
+-- ---- a node constant under assumptions: node p is 1 wherever the nodes `hs` are 1
+
+unfoldable pub units : (ℕ → List ℕ) → List ℕ → List (List ℕ)
+units L [] = []
+units L (a ∷ hs) = (hd (L a) ∷ []) ∷ units L hs
+
+unfoldable pub ones : (ℕ → List ℕ) → List ℕ → Bool
+ones L [] = true
+ones L (a ∷ hs) = eqb (len (L a)) 1 && ones L hs
+
+unfoldable pub goal_imp : List Node → List ℕ → ℕ → List (List ℕ)
+goal_imp ns hs p = tseitin (blast ns).st.gs ++ (units (blast ns).L hs ++ ((neg (hd ((blast ns).L p)) ∷ []) ∷ []))
+
+unfoldable pub ready_imp : List Node → List ℕ → ℕ → Bool
+ready_imp ns hs p = ready ns p && ones (blast ns).L hs
+
+-- every node of `hs` is 1
+unfoldable pub allone : List Node → (ℕ → ℕ) → List ℕ → Bool
+allone ns xs [] = true
+allone ns xs (a ∷ hs) = eqb (eval ns xs a) 1 && allone ns xs hs
+
+pub units-true : (xs : ℕ → ℕ) (τ : ℕ → Bool) (ns : List Node) (hs : List ℕ) → (blast ns).ok ≡ true
+    → sat.Sat.Gates.resp xs τ (blast ns).st.gs ≡ true → ones (blast ns).L hs ≡ true → allone ns xs hs ≡ true
+    → fval τ (units (blast ns).L hs) ≡ true
+unfolding units ones allone fval cval
+units-true xs τ ns [] k r o h = refl
+units-true xs τ ns (a ∷ hs) k r o h =
+    grind (units-true xs τ ns hs k r (grind) (grind), blast-val xs τ ns k r a, bval-single τ ((blast ns).L a) (grind))
+
+pub node-imp : (ns : List Node) (hs : List ℕ) (p : ℕ) (s : List Step) → ready_imp ns hs p ≡ true
+    → check (goal_imp ns hs p) s ≡ true → (xs : ℕ → ℕ) → allone ns xs hs ≡ true → eval ns xs p ≡ 1
+unfolding ready_imp ready goal_imp fval cval
+node-imp ns hs p s rd h xs ha =
+    let b : Blasted = blast ns in
+    let τ : ℕ → Bool = ext xs b.st.gs in
+    let rs = ext-resp xs b.st.n b.st.gs (grind) in
+    let ex : List (List ℕ) = units b.L hs ++ ((neg (hd (b.L p)) ∷ []) ∷ []) in
+    let no = refuted xs b.st.gs ex s h τ rs in
+    let ut = units-true xs τ ns hs (grind) rs (grind) ha in
+    grind (no, ut, fval-append τ (units b.L hs) ((neg (hd (b.L p)) ∷ []) ∷ []), lval-neg τ (hd (b.L p)),
+      blast-val xs τ ns (grind) rs p, bval-single τ (b.L p) (grind))
+
+-- ---- systems
+
+-- a register: input k of the step circuit is its value before the step, node nx its value after; at time 0 its
+-- value is iv if hi, else free
+pub record Reg : Type 0 where
+  pub k : ℕ
+  pub nx : ℕ
+  pub hi : Bool
+  pub iv : ℕ
+
+-- the step circuit, its registers, the constraint node c (steps are taken only where it is 1) and the property
+-- node p (to be 1 in every state reached, wherever c is 1)
+pub record Sys : Type 0 where
+  pub ns : List Node
+  pub rs : List Reg
+  pub c : ℕ
+  pub p : ℕ
+
+unfoldable pub nlen : List Node → ℕ
+nlen [] = 0
+nlen (nd ∷ ns) = suc (nlen ns)
+
+-- input k is a register (the first one named k decides, below)
+unfoldable pub isreg : List Reg → ℕ → Bool
+isreg [] k = false
+isreg (r ∷ rs) k = cond (eqb r.k k) true (isreg rs k)
+
+unfoldable pub rnx : List Reg → ℕ → ℕ
+rnx [] k = 0
+rnx (r ∷ rs) k = cond (eqb r.k k) r.nx (rnx rs k)
+
+unfoldable pub rhi : List Reg → ℕ → Bool
+rhi [] k = false
+rhi (r ∷ rs) k = cond (eqb r.k k) r.hi (rhi rs k)
+
+unfoldable pub riv : List Reg → ℕ → ℕ
+riv [] k = 0
+riv (r ∷ rs) k = cond (eqb r.k k) r.iv (riv rs k)
+
+-- the step circuit's inputs: the registers' values σ, the other inputs x
+unfoldable pub mix : List Reg → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ
+mix rs σ x k = cond (isreg rs k) (σ k) (x k)
+
+-- the registers' values after one step
+unfoldable pub next : Sys → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ
+next S σ x k = eval S.ns (mix S.rs σ x) (rnx S.rs k)
+
+-- the registers' values after n steps from σ, with inputs xs 0, xs 1, ...
+unfoldable pub run : Sys → (ℕ → ℕ) → (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ
+run S σ xs zero = σ
+run S σ xs (suc n) = next S (run S σ xs n) (xs n)
+
+-- node q is 1 in the state σ with inputs x
+pub holds : Sys → ℕ → (ℕ → ℕ) → (ℕ → ℕ) → Type 0
+holds S q σ x = eval S.ns (mix S.rs σ x) q ≡ 1
+
+-- σ is an initial state: every register with an initial value has it
+pub Init : Sys → (ℕ → ℕ) → Type 0
+Init S σ = (k : ℕ) → isreg S.rs k ≡ true → rhi S.rs k ≡ true → σ k ≡ riv S.rs k
+
+-- what the proof needs of a system, checked by computation
+unfoldable pub regsok : ℕ → List Reg → Bool
+regsok n [] = true
+regsok n (r ∷ rs) = ltb r.nx n && regsok n rs
+
+unfoldable pub sysok : Sys → Bool
+sysok S = ltb S.c (nlen S.ns) && ltb S.p (nlen S.ns) && regsok (nlen S.ns) S.rs
+
+pub rnx-lt : (n : ℕ) (rs : List Reg) (k : ℕ) → regsok n rs ≡ true → ltb 0 n ≡ true → ltb (rnx rs k) n ≡ true
+unfolding regsok rnx
+rnx-lt n [] k o h = h
+rnx-lt n (r ∷ rs) k o h = grind (rnx-lt n rs k (grind) h)
+
+-- ---- evaluating lists of nodes
+
+unfoldable pub mapn : (Node → Node) → List Node → List Node
+mapn g [] = []
+mapn g (nd ∷ ns) = g nd ∷ mapn g ns
+
+pub nlen-mapn : (g : Node → Node) (ns : List Node) → nlen (mapn g ns) ≡ nlen ns
+unfolding nlen mapn
+nlen-mapn g [] = refl
+nlen-mapn g (nd ∷ ns) = grind (nlen-mapn g ns)
+
+pub nlen-app : (ms ns : List Node) → nlen (ms ++ ns) ≡ nlen ms + nlen ns
+unfolding nlen
+nlen-app [] ns = grind
+nlen-app (m ∷ ms) ns = grind (nlen-app ms ns)
+
+pub evals-below : (xs : ℕ → ℕ) (i : ℕ) (e : ℕ → ℕ) (ns : List Node) (a : ℕ) → ltb a i ≡ true → evals xs i e ns a ≡ e a
+unfolding evals
+evals-below xs i e [] a h = refl
+evals-below xs i e (nd ∷ ns) a h = grind (evals-below xs (suc i) (set e i (nval xs e nd)) ns a (grind))
+
+pub evals-above : (xs : ℕ → ℕ) (i : ℕ) (e : ℕ → ℕ) (ns : List Node) (a : ℕ) → leb (i + nlen ns) a ≡ true
+    → evals xs i e ns a ≡ e a
+unfolding evals nlen
+evals-above xs i e [] a h = refl
+evals-above xs i e (nd ∷ ns) a h = grind (evals-above xs (suc i) (set e i (nval xs e nd)) ns a (grind))
+
+pub evals-app : (xs : ℕ → ℕ) (i : ℕ) (e : ℕ → ℕ) (ms ns : List Node) (a : ℕ)
+    → evals xs i e (ms ++ ns) a ≡ evals xs (i + nlen ms) (evals xs i e ms) ns a
+unfolding evals nlen
+evals-app xs i e [] ns a = grind
+evals-app xs i e (m ∷ ms) ns a = grind (evals-app xs (suc i) (set e i (nval xs e m)) ms ns a)
+
+-- a shifted copy of a list, evaluated after o nodes, computes what the list computes alone, where each node's copy
+-- computes what the node does when the environments agree above o (and agree below o with E0, which is left alone)
+pub sim : (X Y : ℕ → ℕ) (o : ℕ) (E0 : ℕ → ℕ) (g : Node → Node)
+    → ((e e' : ℕ → ℕ) (nd : Node) → ((a : ℕ) → e (o + a) ≡ e' a) → ((a : ℕ) → ltb a o ≡ true → e a ≡ E0 a)
+        → nval X e (g nd) ≡ nval Y e' nd)
+    → (ns : List Node) (t : ℕ) (e e' : ℕ → ℕ) → ((a : ℕ) → e (o + a) ≡ e' a) → ((a : ℕ) → ltb a o ≡ true → e a ≡ E0 a)
+    → (a : ℕ) → evals X (o + t) e (mapn g ns) (o + a) ≡ evals Y t e' ns a
+unfolding evals mapn
+sim X Y o E0 g hn [] t e e' h1 hb a = h1 a
+sim X Y o E0 g hn (nd ∷ ns) t e e' h1 hb a =
+    let v = hn e e' nd h1 hb in
+    let e2 : ℕ → ℕ = set e (o + t) (nval X e (g nd)) in
+    let e2' : ℕ → ℕ = set e' t (nval Y e' nd) in
+    let h1' : (b : ℕ) → e2 (o + b) ≡ e2' b = λ b. grind (h1 b, v) in
+    let hb' : (b : ℕ) → ltb b o ≡ true → e2 b ≡ E0 b = λ b hlt. grind (hb b hlt) in
+    grind (sim X Y o E0 g hn ns (suc t) e2 e2' h1' hb' a)
+
+-- ---- unrolling
+
+-- a node that is node a's value, cut to w digits
+unfoldable pub stn : ℕ → ℕ → Node
+stn zero a = const 0 0
+stn (suc v) a = slice a v 0
+
+-- input k of copy j. Copy 0: a register with an initial value takes it if b, every other input is input k K.
+-- Copy j + 1: a register is the next-state node of copy j, every other input is input j + 1 + k K.
+unfoldable pub shin : Sys → Bool → ℕ → ℕ → ℕ → ℕ → ℕ → Node
+shin S b K N zero w k = cond (isreg S.rs k && (b && rhi S.rs k)) (const w (riv S.rs k)) (input w (0 + k * K))
+shin S b K N (suc j) w k = cond (isreg S.rs k) (stn w (j * N + rnx S.rs k)) (input w (suc j + k * K))
+
+-- node nd in copy j, whose nodes start at j N (N is the length of the step)
+unfoldable pub sh : Sys → Bool → ℕ → ℕ → ℕ → Node → Node
+sh S b K N j (input w k) = shin S b K N j w k
+sh S b K N j (const w v) = const w v
+sh S b K N j (bnot w a) = bnot w (j * N + a)
+sh S b K N j (band w a c) = band w (j * N + a) (j * N + c)
+sh S b K N j (bor w a c) = bor w (j * N + a) (j * N + c)
+sh S b K N j (bxor w a c) = bxor w (j * N + a) (j * N + c)
+sh S b K N j (ite w d a c) = ite w (j * N + d) (j * N + a) (j * N + c)
+sh S b K N j (slice a u l) = slice (j * N + a) u l
+sh S b K N j (concat w a c) = concat w (j * N + a) (j * N + c)
+sh S b K N j (eq w a c) = eq w (j * N + a) (j * N + c)
+sh S b K N j (ult w a c) = ult w (j * N + a) (j * N + c)
+sh S b K N j (add w a c) = add w (j * N + a) (j * N + c)
+sh S b K N j (sub w a c) = sub w (j * N + a) (j * N + c)
+
+-- m copies of the step, with up to K copies' inputs numbered apart
+unfoldable pub unroll : Sys → Bool → ℕ → ℕ → List Node
+unroll S b K zero = []
+unroll S b K (suc m) = unroll S b K m ++ mapn (sh S b K (nlen S.ns) m) S.ns
+
+-- the unrolled circuit's inputs, from the initial state σ and the inputs xs j of step j
+unfoldable pub uin : Sys → ℕ → (ℕ → ℕ) → (ℕ → ℕ → ℕ) → ℕ → ℕ
+uin S K σ xs i = cond (eqb (i % K) 0) (mix S.rs σ (xs 0) (i / K)) (xs (i % K) (i / K))
+
+pub uin-dec : (S : Sys) (K : ℕ) (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) (j k : ℕ) → ltb j K ≡ true
+    → uin S K σ xs (j + k * K) ≡ cond (eqb j 0) (mix S.rs σ (xs 0) k) (xs j k)
+unfolding uin
+uin-dec S K σ xs j k h =
+    let m1 : (j + k * K) % K ≡ j % K = add-mul-mod_self_right j k K in
+    let m2 : j % K ≡ j = mod-eq_of_lt (grind) in
+    let d1 : (j + k * K) / K ≡ j / K + k = add-mul-div_right j k (grind) in
+    let d2 : j / K ≡ 0 = div-eq_of_lt (grind) in
+    grind (m1, m2, d1, d2)
+
+pub stn-val : (X e : ℕ → ℕ) (w a : ℕ) → nval X e (stn w a) ≡ e a % 2 ^ w
+unfolding stn nval
+stn-val X e zero a = grind (mod-one (e a))
+stn-val X e (suc v) a = grind
+
+pub sh0-val : (S : Sys) (b : Bool) (K : ℕ) (σ x X e e' : ℕ → ℕ) (nd : Node)
+    → ((a : ℕ) → e (zero * nlen S.ns + a) ≡ e' a)
+    → ((k : ℕ) → isreg S.rs k ≡ true → b ≡ true → rhi S.rs k ≡ true → σ k ≡ riv S.rs k)
+    → ((k : ℕ) → X (0 + k * K) ≡ mix S.rs σ x k)
+    → nval X e (sh S b K (nlen S.ns) zero nd) ≡ nval (mix S.rs σ x) e' nd
+unfolding sh shin nval mix
+sh0-val S b K σ x X e e' (input w k) h1 hi hx = grind (hx k, hi k)
+sh0-val S b K σ x X e e' (const w v) h1 hi hx = refl
+sh0-val S b K σ x X e e' (bnot w a) h1 hi hx = grind (h1 a)
+sh0-val S b K σ x X e e' (band w a c) h1 hi hx = grind (h1 a, h1 c)
+sh0-val S b K σ x X e e' (bor w a c) h1 hi hx = grind (h1 a, h1 c)
+sh0-val S b K σ x X e e' (bxor w a c) h1 hi hx = grind (h1 a, h1 c)
+sh0-val S b K σ x X e e' (ite w d a c) h1 hi hx = grind (h1 a, h1 c, h1 d)
+sh0-val S b K σ x X e e' (slice a u l) h1 hi hx = grind (h1 a)
+sh0-val S b K σ x X e e' (concat w a c) h1 hi hx = grind (h1 a, h1 c)
+sh0-val S b K σ x X e e' (eq w a c) h1 hi hx = grind (h1 a, h1 c)
+sh0-val S b K σ x X e e' (ult w a c) h1 hi hx = grind (h1 a, h1 c)
+sh0-val S b K σ x X e e' (add w a c) h1 hi hx = grind (h1 a, h1 c)
+sh0-val S b K σ x X e e' (sub w a c) h1 hi hx = grind (h1 a, h1 c)
+
+pub shS-val : (S : Sys) (b : Bool) (K j : ℕ) (σ x X E0 e e' : ℕ → ℕ) (nd : Node)
+    → ((a : ℕ) → e (suc j * nlen S.ns + a) ≡ e' a)
+    → ((a : ℕ) → ltb a (suc j * nlen S.ns) ≡ true → e a ≡ E0 a)
+    → ((k : ℕ) → isreg S.rs k ≡ true → E0 (j * nlen S.ns + rnx S.rs k) ≡ σ k)
+    → ((k : ℕ) → ltb (rnx S.rs k) (nlen S.ns) ≡ true)
+    → ((k : ℕ) → isreg S.rs k ≡ false → X (suc j + k * K) ≡ x k)
+    → nval X e (sh S b K (nlen S.ns) (suc j) nd) ≡ nval (mix S.rs σ x) e' nd
+unfolding sh shin nval mix
+shS-val S b K j σ x X E0 e e' (input w k) h1 hb he hn hx =
+    let o : suc j * nlen S.ns ≡ j * nlen S.ns + nlen S.ns = suc-mul j (nlen S.ns) in
+    grind (hx k, he k, hn k, hb (j * nlen S.ns + rnx S.rs k), stn-val X e w (j * nlen S.ns + rnx S.rs k), o)
+shS-val S b K j σ x X E0 e e' (const w v) h1 hb he hn hx = refl
+shS-val S b K j σ x X E0 e e' (bnot w a) h1 hb he hn hx = grind (h1 a)
+shS-val S b K j σ x X E0 e e' (band w a c) h1 hb he hn hx = grind (h1 a, h1 c)
+shS-val S b K j σ x X E0 e e' (bor w a c) h1 hb he hn hx = grind (h1 a, h1 c)
+shS-val S b K j σ x X E0 e e' (bxor w a c) h1 hb he hn hx = grind (h1 a, h1 c)
+shS-val S b K j σ x X E0 e e' (ite w d a c) h1 hb he hn hx = grind (h1 a, h1 c, h1 d)
+shS-val S b K j σ x X E0 e e' (slice a u l) h1 hb he hn hx = grind (h1 a)
+shS-val S b K j σ x X E0 e e' (concat w a c) h1 hb he hn hx = grind (h1 a, h1 c)
+shS-val S b K j σ x X E0 e e' (eq w a c) h1 hb he hn hx = grind (h1 a, h1 c)
+shS-val S b K j σ x X E0 e e' (ult w a c) h1 hb he hn hx = grind (h1 a, h1 c)
+shS-val S b K j σ x X E0 e e' (add w a c) h1 hb he hn hx = grind (h1 a, h1 c)
+shS-val S b K j σ x X E0 e e' (sub w a c) h1 hb he hn hx = grind (h1 a, h1 c)
+
+pub byb : {A : Type 0} (c : Bool) → (c ≡ true → A) → (c ≡ false → A) → A
+byb true f g = f refl
+byb false f g = g refl
+
+pub unroll-len : (S : Sys) (b : Bool) (K m : ℕ) → nlen (unroll S b K m) ≡ m * nlen S.ns
+unfolding unroll nlen
+unroll-len S b K zero = grind
+unroll-len S b K (suc m) =
+    grind (unroll-len S b K m, nlen-app (unroll S b K m) (mapn (sh S b K (nlen S.ns) m) S.ns), nlen-mapn (sh S b K (nlen S.ns) m) S.ns,
+      suc-mul m (nlen S.ns))
+
+-- what the copies before the last one compute, for the last one
+pub Upto : Sys → Bool → ℕ → (ℕ → ℕ) → (ℕ → ℕ → ℕ) → ℕ → Type 0
+Upto S b K σ xs m = (j i : ℕ) → ltb j m ≡ true → ltb i (nlen S.ns) ≡ true
+    → eval (unroll S b K m) (uin S K σ xs) (j * nlen S.ns + i) ≡ eval S.ns (mix S.rs (run S σ xs j) (xs j)) i
+
+-- the last copy computes the step from the state the copies before it reach
+pub last-val : (S : Sys) (b : Bool) (K : ℕ) (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) → sysok S ≡ true
+    → ((k : ℕ) → isreg S.rs k ≡ true → b ≡ true → rhi S.rs k ≡ true → σ k ≡ riv S.rs k)
+    → (m : ℕ) → ltb m K ≡ true → Upto S b K σ xs m → (i : ℕ) → ltb i (nlen S.ns) ≡ true
+    → eval (unroll S b K (suc m)) (uin S K σ xs) (m * nlen S.ns + i) ≡ eval S.ns (mix S.rs (run S σ xs m) (xs m)) i
+unfolding unroll eval run next sysok Upto nlen
+last-val S b K σ xs ok hi zero hm up i hl =
+    let A : List Node = unroll S b K zero in
+    let U : ℕ → ℕ = uin S K σ xs in
+    let E : ℕ → ℕ = eval A U in
+    let g : Node → Node = sh S b K (nlen S.ns) zero in
+    let h1 : (a : ℕ) → E (zero * nlen S.ns + a) ≡ 0 = λ a. grind (evals-above U 0 (λ j. 0) A (zero * nlen S.ns + a) (grind)) in
+    let hb : (a : ℕ) → ltb a (zero * nlen S.ns) ≡ true → E a ≡ E a = λ a h. refl in
+    let hx : (k : ℕ) → U (0 + k * K) ≡ mix S.rs σ (xs 0) k = λ k. grind (uin-dec S K σ xs 0 k (grind)) in
+    let hn : (e e' : ℕ → ℕ) (nd : Node) → ((a : ℕ) → e (zero * nlen S.ns + a) ≡ e' a)
+        → ((a : ℕ) → ltb a (zero * nlen S.ns) ≡ true → e a ≡ E a) → nval U e (g nd) ≡ nval (mix S.rs σ (xs 0)) e' nd =
+        λ e e' nd q1 qb. sh0-val S b K σ (xs 0) U e e' nd q1 hi hx in
+    let sm = sim U (mix S.rs σ (xs 0)) (zero * nlen S.ns) E g hn S.ns 0 E (λ j. 0) h1 hb i in
+    grind (sm, evals-app U 0 (λ j. 0) A (mapn g S.ns) (zero * nlen S.ns + i), unroll-len S b K zero)
+last-val S b K σ xs ok hi (suc m) hm up i hl =
+    let N : ℕ = nlen S.ns in
+    let A : List Node = unroll S b K (suc m) in
+    let U : ℕ → ℕ = uin S K σ xs in
+    let E : ℕ → ℕ = eval A U in
+    let g : Node → Node = sh S b K (nlen S.ns) (suc m) in
+    let σ1 : ℕ → ℕ = run S σ xs (suc m) in
+    let Y : ℕ → ℕ = mix S.rs σ1 (xs (suc m)) in
+    let h1 : (a : ℕ) → E (suc m * N + a) ≡ 0 = λ a. grind (evals-above U 0 (λ j. 0) A (suc m * N + a) (grind (unroll-len S b K (suc m)))) in
+    let hb : (a : ℕ) → ltb a (suc m * N) ≡ true → E a ≡ E a = λ a h. refl in
+    let hn0 : ltb 0 N ≡ true = grind in
+    let hr : (k : ℕ) → ltb (rnx S.rs k) N ≡ true = λ k. rnx-lt N S.rs k (grind) hn0 in
+    let he : (k : ℕ) → isreg S.rs k ≡ true → E (m * N + rnx S.rs k) ≡ σ1 k = λ k h. grind (up m (rnx S.rs k) (grind) (hr k)) in
+    let hx : (k : ℕ) → isreg S.rs k ≡ false → U (suc m + k * K) ≡ xs (suc m) k =
+        λ k h. grind (uin-dec S K σ xs (suc m) k hm) in
+    let hn : (e e' : ℕ → ℕ) (nd : Node) → ((a : ℕ) → e (suc m * N + a) ≡ e' a)
+        → ((a : ℕ) → ltb a (suc m * N) ≡ true → e a ≡ E a) → nval U e (g nd) ≡ nval Y e' nd =
+        λ e e' nd q1 qb. shS-val S b K m σ1 (xs (suc m)) U E e e' nd q1 qb he hr hx in
+    let sm = sim U Y (suc m * N) E g hn S.ns 0 E (λ j. 0) h1 hb i in
+    grind (sm, evals-app U 0 (λ j. 0) A (mapn g S.ns) (suc m * N + i), unroll-len S b K (suc m))
+
+-- the unrolled circuit computes, in copy j, the step from the state reached after j steps
+pub unroll-val : (S : Sys) (b : Bool) (K : ℕ) (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) → sysok S ≡ true
+    → ((k : ℕ) → isreg S.rs k ≡ true → b ≡ true → rhi S.rs k ≡ true → σ k ≡ riv S.rs k)
+    → (m : ℕ) → leb m K ≡ true → Upto S b K σ xs m
+unfolding unroll eval Upto
+unroll-val S b K σ xs ok hi zero hm = λ j i hj hl. grind
+unroll-val S b K σ xs ok hi (suc m) hm =
+    let N : ℕ = nlen S.ns in
+    let A : List Node = unroll S b K m in
+    let U : ℕ → ℕ = uin S K σ xs in
+    let up : Upto S b K σ xs m = unroll-val S b K σ xs ok hi m (grind) in
+    λ j i hj hl. byb (ltb j m)
+      (λ lt.
+        let q : suc j * N ≤ m * N = mul-le-mul_right N (grind) in
+        grind (up j i lt hl, evals-app U 0 (λ t. 0) A (mapn (sh S b K (nlen S.ns) m) S.ns) (j * N + i), unroll-len S b K m,
+          evals-below U (0 + nlen A) (eval A U) (mapn (sh S b K (nlen S.ns) m) S.ns) (j * N + i) (grind (q, suc-mul j N, unroll-len S b K m))))
+      (λ ge. grind (last-val S b K σ xs ok hi m (grind) up i hl))
+
+-- ---- k-induction
+
+-- node q of copies 0 .. m - 1
+unfoldable pub idxs : ℕ → ℕ → ℕ → List ℕ
+idxs n q zero = []
+idxs n q (suc m) = (m * n + q) ∷ idxs n q m
+
+-- the case of m + 1 copies, from the initial values if b, else from any state: the constraint in every copy and
+-- the property in every copy but the last imply the property in the last
+unfoldable pub kcirc : Sys → Bool → ℕ → List Node
+kcirc S b m = unroll S b (suc m) (suc m)
+
+unfoldable pub kasms : Sys → ℕ → List ℕ
+kasms S m = idxs (nlen S.ns) S.c (suc m) ++ idxs (nlen S.ns) S.p m
+
+unfoldable pub kgoal : Sys → ℕ → ℕ
+kgoal S m = m * nlen S.ns + S.p
+
+-- a checked refutation of the case's negation
+unfoldable pub kcase : Sys → Bool → ℕ → List Step → Bool
+kcase S b m s = ready_imp (kcirc S b m) (kasms S m) (kgoal S m) && check (goal_imp (kcirc S b m) (kasms S m) (kgoal S m)) s
+
+-- base cases: certificate i refutes the case of i + 1 copies from the initial values
+unfoldable pub bases : Sys → ℕ → List (List Step) → Bool
+bases S i [] = true
+bases S i (s ∷ ss) = kcase S true i s && bases S (suc i) ss
+
+unfoldable pub blen : List (List Step) → ℕ
+blen [] = 0
+blen (s ∷ ss) = suc (blen ss)
+
+-- what a case says
+pub Case : Sys → Bool → ℕ → Type 0
+Case S b m = (σ : ℕ → ℕ) → ((k : ℕ) → isreg S.rs k ≡ true → b ≡ true → rhi S.rs k ≡ true → σ k ≡ riv S.rs k)
+    → (xs : ℕ → ℕ → ℕ) → ((j : ℕ) → ltb j (suc m) ≡ true → holds S S.c (run S σ xs j) (xs j))
+    → ((j : ℕ) → ltb j m ≡ true → holds S S.p (run S σ xs j) (xs j)) → holds S S.p (run S σ xs m) (xs m)
+
+pub allone-app : (ns : List Node) (xs : ℕ → ℕ) (hs ks : List ℕ) → allone ns xs hs ≡ true → allone ns xs ks ≡ true
+    → allone ns xs (hs ++ ks) ≡ true
+unfolding allone
+allone-app ns xs [] ks h k = k
+allone-app ns xs (a ∷ hs) ks h k = grind (allone-app ns xs hs ks (grind) k)
+
+pub idxs-one : (ns : List Node) (xs : ℕ → ℕ) (n q m : ℕ) → ((j : ℕ) → ltb j m ≡ true → eval ns xs (j * n + q) ≡ 1)
+    → allone ns xs (idxs n q m) ≡ true
+unfolding allone idxs
+idxs-one ns xs n q zero h = refl
+idxs-one ns xs n q (suc m) h = grind (h m (grind), idxs-one ns xs n q m (λ j hj. h j (grind)))
+
+pub kcase-sound : (S : Sys) (b : Bool) (m : ℕ) (s : List Step) → sysok S ≡ true → kcase S b m s ≡ true → Case S b m
+unfolding kcase kcirc kasms kgoal Case holds sysok Upto
+kcase-sound S b m s ok h σ hi xs hc hp =
+    let N : ℕ = nlen S.ns in
+    let G : List Node = kcirc S b m in
+    let U : ℕ → ℕ = uin S (suc m) σ xs in
+    let up : Upto S b (suc m) σ xs (suc m) = unroll-val S b (suc m) σ xs ok hi (suc m) (grind) in
+    let ac = idxs-one G U N S.c (suc m) (λ j hj. grind (up j S.c hj (grind), hc j hj)) in
+    let ap = idxs-one G U N S.p m (λ j hj. grind (up j S.p (grind) (grind), hp j hj)) in
+    let r = node-imp G (kasms S m) (kgoal S m) s (grind) (grind) U (allone-app G U (idxs N S.c (suc m)) (idxs N S.p m) ac ap) in
+    grind (r, up m S.p (grind) (grind))
+
+pub bases-sound : (S : Sys) (i : ℕ) (ss : List (List Step)) → sysok S ≡ true → bases S i ss ≡ true
+    → (m : ℕ) → leb i m ≡ true → ltb m (i + blen ss) ≡ true → Case S true m
+unfolding bases blen
+bases-sound S i [] ok h m h1 h2 = grind
+bases-sound S i (s ∷ ss) ok h m h1 h2 =
+    byb (eqb m i)
+      (λ e. let p : i ≡ m = grind in subst (λ t. Case S true t) p (kcase-sound S true i s ok (grind)))
+      (λ ne. bases-sound S (suc i) ss ok (grind) m (grind) (grind))
+
+-- the run from step a on is the run from the state reached at a
+pub run-shift : (S : Sys) (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) (a n : ℕ)
+    → run S (run S σ xs a) (λ j. xs (j + a)) n ≡ run S σ xs (n + a)
+unfolding run
+run-shift S σ xs a zero = grind
+run-shift S σ xs a (suc n) = grind (run-shift S σ xs a n)
+
+-- one more step of the induction: the property at step i, from the property at every step before it
+pub kinduct-one : (S : Sys) (ss : List (List Step)) (st : List Step) → sysok S ≡ true → bases S 0 ss ≡ true
+    → kcase S false (blen ss) st ≡ true → (σ : ℕ → ℕ) → Init S σ → (xs : ℕ → ℕ → ℕ) → (i : ℕ)
+    → ((j : ℕ) → ltb j (suc i) ≡ true → holds S S.c (run S σ xs j) (xs j))
+    → ((j : ℕ) → ltb j i ≡ true → holds S S.p (run S σ xs j) (xs j)) → holds S S.p (run S σ xs i) (xs i)
+unfolding Init Case holds
+kinduct-one S ss st ok hb hs σ hI xs i hc hp =
+    let k : ℕ = blen ss in
+    byb (ltb i k)
+      (λ lt. bases-sound S 0 ss ok hb i (grind) (grind) σ (λ r h1 h2 h3. hI r h1 h3) xs hc hp)
+      (λ ge.
+        let a : ℕ = i - k in
+        let σ' : ℕ → ℕ = run S σ xs a in
+        let xs' : ℕ → ℕ → ℕ = λ j. xs (j + a) in
+        let c = kcase-sound S false k st ok hs σ' (λ r h1 h2 h3. grind) xs'
+          (λ j hj. grind (hc (j + a) (grind), run-shift S σ xs a j))
+          (λ j hj. grind (hp (j + a) (grind), run-shift S σ xs a j)) in
+        grind (c, run-shift S σ xs a k))
+
+-- strong induction over the steps
+pub kinduct-upto : (S : Sys) (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) (n : ℕ)
+    → ((i : ℕ) → ltb i (suc n) ≡ true → holds S S.c (run S σ xs i) (xs i))
+    → ((i : ℕ) → ((j : ℕ) → ltb j (suc i) ≡ true → holds S S.c (run S σ xs j) (xs j))
+        → ((j : ℕ) → ltb j i ≡ true → holds S S.p (run S σ xs j) (xs j)) → holds S S.p (run S σ xs i) (xs i))
+    → (t : ℕ) → leb t n ≡ true → (i : ℕ) → ltb i (suc t) ≡ true → holds S S.p (run S σ xs i) (xs i)
+kinduct-upto S σ xs n hc one zero h i hi = one i (λ j hj. hc j (grind)) (λ j hj. grind)
+kinduct-upto S σ xs n hc one (suc t) h i hi =
+    byb (ltb i (suc t))
+      (λ lt. kinduct-upto S σ xs n hc one t (grind) i lt)
+      (λ ge. one i (λ j hj. hc j (grind)) (λ j hj. kinduct-upto S σ xs n hc one t (grind) j (grind)))
+
+-- k-induction is sound: if the base cases and the step are refuted, the property holds in every state reached
+-- from an initial state by steps on which the constraint holds
+pub kinduct-sound : (S : Sys) (ss : List (List Step)) (st : List Step) → sysok S ≡ true → bases S 0 ss ≡ true
+    → kcase S false (blen ss) st ≡ true → (σ : ℕ → ℕ) → Init S σ → (xs : ℕ → ℕ → ℕ) → (n : ℕ)
+    → ((i : ℕ) → ltb i (suc n) ≡ true → holds S S.c (run S σ xs i) (xs i)) → holds S S.p (run S σ xs n) (xs n)
+kinduct-sound S ss st ok hb hs σ hI xs n hc =
+    let one = kinduct-one S ss st ok hb hs σ hI xs in
+    let Q : ℕ → Type 0 = λ t. (i : ℕ) → ltb i (suc t) ≡ true → holds S S.p (run S σ xs i) (xs i) in
+    let upto : (t : ℕ) → leb t n ≡ true → Q t = kinduct-upto S σ xs n hc one in
+    upto n (grind) n (grind)
+
+-- ---- strengthening: k-induction of a stronger node q (the property and an invariant that an untrusted tool, such
+-- as a PDR engine, found), and one combinational refutation that q (with the constraint) implies the property
+
+unfoldable pub withp : Sys → ℕ → Sys
+withp S q = record { ns = S.ns; rs = S.rs; c = S.c; p = q }
+
+unfoldable pub implies : Sys → ℕ → List Step → Bool
+implies S q s = ready_imp S.ns (S.c ∷ q ∷ []) S.p && check (goal_imp S.ns (S.c ∷ q ∷ []) S.p) s
+
+pub kinduct-strong : (S : Sys) (q : ℕ) (ss : List (List Step)) (st sq : List Step) → sysok (withp S q) ≡ true
+    → bases (withp S q) 0 ss ≡ true → kcase (withp S q) false (blen ss) st ≡ true → implies S q sq ≡ true
+    → (σ : ℕ → ℕ) → Init S σ → (xs : ℕ → ℕ → ℕ) → (n : ℕ)
+    → ((i : ℕ) → ltb i (suc n) ≡ true → holds S S.c (run S σ xs i) (xs i)) → holds S S.p (run S σ xs n) (xs n)
+unfolding withp implies holds Init run next allone
+kinduct-strong S q ss st sq ok hb hs hq σ hI xs n hc =
+    let r = kinduct-sound (withp S q) ss st ok hb hs σ hI xs n hc in
+    node-imp S.ns (S.c ∷ q ∷ []) S.p sq (grind) (grind) (mix S.rs (run S σ xs n) (xs n)) (grind (hc n (grind), r))
+
+-- what a proof by `kinduct-sound S ss st refl refl refl` has to unfold, beyond the checker and the blaster
+pub unfolding kinductor = (sysok, regsok, nlen, bases, blen, kcase, kcirc, kasms, kgoal, idxs, unroll, mapn, sh, shin,
+    stn, isreg, rnx, rhi, riv, goal_imp, ready_imp, units, ones, withp, implies)

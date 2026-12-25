@@ -5,3 +5,4 @@ pub mod Lrat
 pub mod Gates
 pub mod Blast
 pub mod Circuit
+pub mod Seq
