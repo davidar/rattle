@@ -2,7 +2,8 @@
 
 -- A checker of LRAT refutations, and its soundness: if `check_refutation f cert` computes to `true`, no
 -- assignment satisfies the formula f.
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌/◌
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌^◌
+from native.Bits use test_bit, test_bit-bit_or, test_bit-two-pow, zero-test_bit
 from native.Bool use eqb
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
@@ -10,16 +11,25 @@ from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
 from sat.Sat.Cnf use cval, fval, lval, lval-neg, neg
 
--- ---- a partial assignment: the list of literals it makes true
+-- ---- a partial assignment: the set of literals it makes true, as the binary digits of a number
 
-unfoldable pub mem : ℕ → List ℕ → Bool
-mem l [] = false
-mem l (k ∷ a) = cond (eqb l k) true (mem l a)
+abbrev pub mem : ℕ → ℕ → Bool
+mem l a = test_bit a l
 
--- every literal of the list is true under τ
-unfoldable pub agree : (ℕ → Bool) → List ℕ → Bool
-agree τ [] = true
-agree τ (k ∷ a) = lval τ k && agree τ a
+abbrev pub push : ℕ → ℕ → ℕ
+push l a = bit_or a (2 ^ l)
+
+-- every literal in the set is true under τ
+pub Agree : (ℕ → Bool) → ℕ → Type 0
+Agree τ a = (l : ℕ) → test_bit a l ≡ true → lval τ l ≡ true
+
+pub agree-zero : (τ : ℕ → Bool) → Agree τ 0
+unfolding Agree
+agree-zero τ l h = grind (zero-test_bit l)
+
+pub agree-push : (τ : ℕ → Bool) (l a : ℕ) → Agree τ a → lval τ l ≡ true → Agree τ (push l a)
+unfolding Agree
+agree-push τ l a ag t k h = grind (ag k, test_bit-bit_or a (2 ^ l) k, test_bit-two-pow l k)
 
 pub data Res : Type 0 where
   conflict : Res
@@ -27,42 +37,41 @@ pub data Res : Type 0 where
   many : Res
 
 -- the literals of a clause that the assignment does not make false: none, one, or more
-unfoldable pub only : List ℕ → ℕ → List ℕ → Res
+unfoldable pub only : ℕ → ℕ → List ℕ → Res
 only a l [] = unit l
 only a l (k ∷ c) = cond (mem (neg k) a) (only a l c) many
 
-unfoldable pub scan : List ℕ → List ℕ → Res
+unfoldable pub scan : ℕ → List ℕ → Res
 scan a [] = conflict
 scan a (k ∷ c) = cond (mem (neg k) a) (scan a c) (only a k c)
 
-pub mem-agree : (τ : ℕ → Bool) (l : ℕ) (a : List ℕ) → agree τ a ≡ true → mem l a ≡ true → lval τ l ≡ true
-unfolding mem agree
-mem-agree τ l [] ag h = grind
-mem-agree τ l (k ∷ a) ag h = grind (mem-agree τ l a)
+pub mem-agree : (τ : ℕ → Bool) (l a : ℕ) → Agree τ a → mem l a ≡ true → lval τ l ≡ true
+unfolding Agree
+mem-agree τ l a ag h = ag l h
 
 -- a literal whose opposite the assignment holds is false
-pub false-of-mem-neg : (τ : ℕ → Bool) (k : ℕ) (a : List ℕ) → agree τ a ≡ true → mem (neg k) a ≡ true
+pub false-of-mem-neg : (τ : ℕ → Bool) (k : ℕ) (a : ℕ) → Agree τ a → mem (neg k) a ≡ true
     → lval τ k ≡ false
 false-of-mem-neg τ k a ag h = grind (mem-agree τ (neg k) a ag h, lval-neg τ k)
 
-pub only-unit : (τ : ℕ → Bool) (a : List ℕ) (l : ℕ) (c : List ℕ) (u : ℕ) → agree τ a ≡ true
+pub only-unit : (τ : ℕ → Bool) (a : ℕ) (l : ℕ) (c : List ℕ) (u : ℕ) → Agree τ a
     → only a l c ≡ unit u → (lval τ l || cval τ c) ≡ true → lval τ u ≡ true
 unfolding only cval
 only-unit τ a l [] u ag h t = grind
 only-unit τ a l (k ∷ c) u ag h t = grind (only-unit τ a l c u ag, false-of-mem-neg τ k a ag)
 
-only-not-conflict : (a : List ℕ) (l : ℕ) (c : List ℕ) → only a l c ≡ conflict → ⊥
+only-not-conflict : (a : ℕ) (l : ℕ) (c : List ℕ) → only a l c ≡ conflict → ⊥
 unfolding only
 only-not-conflict a l [] h = grind
 only-not-conflict a l (k ∷ c) h = grind (only-not-conflict a l c)
 
-pub scan-conflict : (τ : ℕ → Bool) (a : List ℕ) (c : List ℕ) → agree τ a ≡ true
+pub scan-conflict : (τ : ℕ → Bool) (a : ℕ) (c : List ℕ) → Agree τ a
     → scan a c ≡ conflict → cval τ c ≡ false
 unfolding scan cval
 scan-conflict τ a [] ag h = refl
 scan-conflict τ a (k ∷ c) ag h = grind (scan-conflict τ a c ag, false-of-mem-neg τ k a ag, only-not-conflict a k c)
 
-pub scan-unit : (τ : ℕ → Bool) (a : List ℕ) (c : List ℕ) (u : ℕ) → agree τ a ≡ true
+pub scan-unit : (τ : ℕ → Bool) (a : ℕ) (c : List ℕ) (u : ℕ) → Agree τ a
     → scan a c ≡ unit u → cval τ c ≡ true → lval τ u ≡ true
 unfolding scan cval
 scan-unit τ a [] u ag h t = grind
@@ -112,35 +121,36 @@ put-true τ (suc n) (node w l r) k v at ov = grind (put-true τ n l (k / 2) v, p
 
 -- ---- reverse unit propagation along the hints
 
-unfoldable pub after : Res → List ℕ → (List ℕ → Bool) → Bool
+unfoldable pub after : Res → ℕ → (ℕ → Bool) → Bool
 after conflict a r = true
-after (unit l) a r = r (l ∷ a)
+after (unit l) a r = r (push l a)
 after many a r = false
 
-unfoldable pub hint : Option (List ℕ) → List ℕ → (List ℕ → Bool) → Bool
+unfoldable pub hint : Option (List ℕ) → ℕ → (ℕ → Bool) → Bool
 hint none a r = false
 hint (some c) a r = after (scan a c) a r
 
 -- the hints, in turn, each leave one literal (it joins the assignment) or none (a conflict)
-unfoldable pub rup : Tree → List ℕ → List ℕ → Bool
+unfoldable pub rup : Tree → List ℕ → ℕ → Bool
 rup t [] a = false
 rup t (h ∷ hs) a = hint (lookup t h) a (rup t hs)
 
-pub rup-sound : (τ : ℕ → Bool) (t : Tree) (hs : List ℕ) (a : List ℕ) → alltrue τ t ≡ true → agree τ a ≡ true
+pub rup-sound : (τ : ℕ → Bool) (t : Tree) (hs : List ℕ) (a : ℕ) → alltrue τ t ≡ true → Agree τ a
     → rup t hs a ≡ true → ⊥
-unfolding rup hint after agree
+unfolding rup hint after
 rup-sound τ t [] a at ag h = grind
 rup-sound τ t (k ∷ hs) a at ag h =
-    grind (rup-sound τ t hs, lookup-true τ t k, scan-conflict τ a, scan-unit τ a)
+    grind (rup-sound τ t hs, lookup-true τ t k, scan-conflict τ a, scan-unit τ a, agree-push τ)
 
-unfoldable pub negs : List ℕ → List ℕ
-negs [] = []
-negs (l ∷ c) = neg l ∷ negs c
+-- the assignment that makes the clause false
+unfoldable pub negs : List ℕ → ℕ
+negs [] = 0
+negs (l ∷ c) = push (neg l) (negs c)
 
-pub agree-negs : (τ : ℕ → Bool) (c : List ℕ) → cval τ c ≡ false → agree τ (negs c) ≡ true
-unfolding negs agree cval
-agree-negs τ [] h = refl
-agree-negs τ (l ∷ c) h = grind (agree-negs τ c, lval-neg τ l)
+pub agree-negs : (τ : ℕ → Bool) (c : List ℕ) → cval τ c ≡ false → Agree τ (negs c)
+unfolding negs cval
+agree-negs τ [] h = agree-zero τ
+agree-negs τ (l ∷ c) h = agree-push τ (neg l) (negs c) (agree-negs τ c (grind)) (grind (lval-neg τ l))
 
 -- a clause whose negation propagates to a conflict holds wherever the tree holds
 pub rup-clause : (τ : ℕ → Bool) (t : Tree) (hs : List ℕ) (c : List ℕ) → alltrue τ t ≡ true
@@ -206,5 +216,35 @@ pub check-sound : (f : List (List ℕ)) (s : List Step) → check f s ≡ true �
 unfolding check alltrue
 check-sound f s h τ = grind (run-sound τ (load 1 leaf f) s, load-true τ 1 leaf f)
 
+-- ---- packed certificates: one number per step, so that a long certificate is a short term
+
+-- A number holds a list of numbers in fields of 32 binary digits, lowest first. A clause, or a list of clause
+-- numbers, is the list of its fields up to the first that is zero (literals and clause numbers are not).
+abbrev pub base : ℕ
+base = 4294967296
+
+-- at most n fields
+unfoldable pub fields : ℕ → ℕ → List ℕ
+fields zero x = []
+fields (suc n) x = cond (eqb x 0) [] (x % base ∷ fields n (x / base))
+
+-- a step: fields 0, i, n, then the n literals, then the hints (`add`); or 1, then the clause numbers (`del`)
+unfoldable pub unpack : ℕ → Step
+unpack x =
+    let r : ℕ = x / base in
+    let s : ℕ = r / base in
+    let n : ℕ = s % base in
+    let q : ℕ = s / base in
+    cond (eqb (x % base) 0) (add (r % base) (fields n q) (fields base (q / 2 ^ (32 * n)))) (del (fields base r))
+
+unfoldable pub unpack_all : List ℕ → List Step
+unpack_all [] = []
+unpack_all (x ∷ xs) = unpack x ∷ unpack_all xs
+
+unfoldable pub clauses : List ℕ → List (List ℕ)
+clauses [] = []
+clauses (x ∷ xs) = fields base x ∷ clauses xs
+
 -- what a proof by `check-sound f s refl` has to unfold
-pub unfolding checker = (check, run, load, dels, isnil, negs, rup, hint, after, put, lookup, scan, only, mem, neg)
+pub unfolding checker = (check, run, load, dels, isnil, negs, rup, hint, after, put, lookup, scan, only, neg, test_bit,
+    fields, unpack, unpack_all, clauses)
