@@ -115,11 +115,11 @@ run S σ xs zero = σ
 run S σ xs (suc n) = next S (run S σ xs n) (xs n)
 
 -- node q is 1 in the state σ with inputs x
-pub holds : Sys → ℕ → (ℕ → ℕ) → (ℕ → ℕ) → Type 0
+unfoldable pub holds : Sys → ℕ → (ℕ → ℕ) → (ℕ → ℕ) → Type 0
 holds S q σ x = eval S.ns (mix S.rs σ x) q ≡ 1
 
 -- σ is an initial state: every register with an initial value has it
-pub Init : Sys → (ℕ → ℕ) → Type 0
+unfoldable pub Init : Sys → (ℕ → ℕ) → Type 0
 Init S σ = (k : ℕ) → isreg S.rs k ≡ true → rhi S.rs k ≡ true → σ k ≡ riv S.rs k
 
 -- what the proof needs of a system, checked by computation
