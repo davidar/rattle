@@ -17,7 +17,7 @@ from std.List use List, [], ◌∷◌
 from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
 from sat.Sat.Circuit use
     Node, add, band, bnot, bor, bxor, concat, const, eq, eval, evals, input, ite, nval, set, slice, sub, ult
-from sat.Sat.Seq use Reg, Sys, isreg, mix, next, rnx, run
+from sat.Sat.Seq use Reg, Sys, evals-below, isreg, mix, next, nlen, rnx, run
 
 -- what is known of a number: nothing; below 2 ^ w, the digits of z are 0 and those of o are 1; exactly v (w is only
 -- a note of the width)
@@ -398,43 +398,163 @@ nknown-is X t (sub w a b) xs e p q = tarith-is (λ x y. x + 2 ^ w - y) w (get t 
 unfoldable pub DEEP : ℕ
 DEEP = 32
 
-unfoldable pub knowns : Known → ℕ → Known → List Node → Known
-knowns X i t [] = t
-knowns X i t (nd ∷ ns) = knowns X (suc i) (put DEEP t i (nknown X t nd)) ns
+unfoldable pub nodeat : List Node → ℕ → Node
+nodeat [] i = const 0 0
+nodeat (nd ∷ ns) zero = nd
+nodeat (nd ∷ ns) (suc i) = nodeat ns i
 
-pub knowns-is : (X t : Known) (i : ℕ) (ns : List Node) (xs e : ℕ → ℕ) → Knows X xs → Knows t e → Knows (knowns X i t ns) (evals xs i e ns)
-unfolding knowns evals
-knowns-is X t i [] xs e p q = q
-knowns-is X t i (nd ∷ ns) xs e p q = knowns-is X (put DEEP t i (nknown X t nd)) (suc i) ns xs (set e i (nval xs e nd)) p
-    (unfold Knows in knows-put DEEP t i (nknown X t nd) e (nval xs e nd) q (nknown-is X t nd xs e p q))
+-- a node names only nodes names_below i
+unfoldable pub names_below : ℕ → Node → Bool
+names_below i (input w k) = true
+names_below i (const w v) = true
+names_below i (bnot w a) = ltb a i
+names_below i (band w a b) = ltb a i && ltb b i
+names_below i (bor w a b) = ltb a i && ltb b i
+names_below i (bxor w a b) = ltb a i && ltb b i
+names_below i (ite w c a b) = ltb c i && ltb a i && ltb b i
+names_below i (slice a u l) = ltb a i
+names_below i (concat wb a b) = ltb a i && ltb b i
+names_below i (eq w a b) = ltb a i && ltb b i
+names_below i (ult w a b) = ltb a i && ltb b i
+names_below i (add w a b) = ltb a i && ltb b i
+names_below i (sub w a b) = ltb a i && ltb b i
+
+unfoldable pub wf : ℕ → List Node → Bool
+wf i [] = true
+wf i (nd ∷ ns) = names_below i nd && wf (suc i) ns
+
+pub nval-ext : (xs e e' : ℕ → ℕ) (i : ℕ) (nd : Node) → ((a : ℕ) → ltb a i ≡ true → e a ≡ e' a) → names_below i nd ≡ true
+    → nval xs e nd ≡ nval xs e' nd
+unfolding names_below nval
+nval-ext xs e e' i (input w k) h b = refl
+nval-ext xs e e' i (const w v) h b = refl
+nval-ext xs e e' i (bnot w a) h b = grind (h a)
+nval-ext xs e e' i (band w a c) h b = grind (h a, h c)
+nval-ext xs e e' i (bor w a c) h b = grind (h a, h c)
+nval-ext xs e e' i (bxor w a c) h b = grind (h a, h c)
+nval-ext xs e e' i (ite w d a c) h b = grind (h d, h a, h c)
+nval-ext xs e e' i (slice a u l) h b = grind (h a)
+nval-ext xs e e' i (concat w a c) h b = grind (h a, h c)
+nval-ext xs e e' i (eq w a c) h b = grind (h a, h c)
+nval-ext xs e e' i (ult w a c) h b = grind (h a, h c)
+nval-ext xs e e' i (add w a c) h b = grind (h a, h c)
+nval-ext xs e e' i (sub w a c) h b = grind (h a, h c)
+
+pub evals-fix : (xs : ℕ → ℕ) (i : ℕ) (e : ℕ → ℕ) (ns : List Node) (j : ℕ) → wf i ns ≡ true → ltb j (nlen ns) ≡ true
+    → evals xs i e ns (i + j) ≡ nval xs (evals xs i e ns) (nodeat ns j)
+unfolding evals wf nodeat nlen
+evals-fix xs i e [] j w h = grind
+evals-fix xs i e (nd ∷ ns) zero w h =
+    let e1 : ℕ → ℕ = set e i (nval xs e nd) in
+    let hb : (a : ℕ) → ltb a i ≡ true → e a ≡ evals xs (suc i) e1 ns a =
+        λ a ha. grind (evals-below xs (suc i) e1 ns a (grind)) in
+    grind (evals-below xs (suc i) e1 ns i (grind), nval-ext xs e (evals xs (suc i) e1 ns) i nd hb (grind))
+evals-fix xs i e (nd ∷ ns) (suc j) w h =
+    grind (evals-fix xs (suc i) (set e i (nval xs e nd)) ns j (grind) (grind))
+
+
+at_key : (f : ℕ → ℕ) (j k : ℕ) (b : Bool) → eqb j k ≡ b → cond b (f k) (f j) ≡ f j
+at_key f j k true e = let z : k ≡ j = grind in ap f z
+at_key f j k false e = refl
+
+-- ---- only the nodes that matter: `keep` lists node numbers, in order. A node left out is not known, which is always sound, so
+-- whoever finds the list need not be trusted.
+
+pub record At : Type 0 where
+  pub i : ℕ
+  pub nd : Node
+
+unfoldable pub pick : List ℕ → ℕ → List Node → List At
+pick [] i ns = []
+pick (k ∷ ks) i [] = []
+pick (k ∷ ks) i (nd ∷ ns) = cond (eqb i k) (record { i = i; nd = nd } ∷ pick ks (suc i) ns) (pick (k ∷ ks) (suc i) ns)
+
+-- E gives each picked node its operator's value
+unfoldable pub Fixed : (ℕ → ℕ) → (ℕ → ℕ) → List At → Type 0
+Fixed xs E [] = zero ≡ zero
+Fixed xs E (a ∷ as_) = (E a.i ≡ nval xs E a.nd) × Fixed xs E as_
+
+pick-go : (xs E : ℕ → ℕ) (b : Bool) (i : ℕ) (nd : Node) (as_ bs : List At) → E i ≡ nval xs E nd → Fixed xs E as_ → Fixed xs E bs
+    → Fixed xs E (cond b (record { i = i; nd = nd } ∷ as_) bs)
+unfolding Fixed
+pick-go xs E true i nd as_ bs h p q = (h, p)
+pick-go xs E false i nd as_ bs h p q = q
+
+pick-fixed : (xs E : ℕ → ℕ) (ks : List ℕ) (i : ℕ) (ns : List Node)
+    → ((j : ℕ) → ltb j (nlen ns) ≡ true → E (i + j) ≡ nval xs E (nodeat ns j)) → Fixed xs E (pick ks i ns)
+unfolding pick Fixed nlen nodeat
+pick-fixed xs E [] i ns h = refl
+pick-fixed xs E (k ∷ ks) i [] h = refl
+pick-fixed xs E (k ∷ ks) i (nd ∷ ns) h =
+    let z : (j : ℕ) → suc i + j ≡ i + suc j = λ j. grind in
+    let h' : (j : ℕ) → ltb j (nlen ns) ≡ true → E (suc i + j) ≡ nval xs E (nodeat ns j) = λ j l. ap E (z j) ∙ h (suc j) (grind) in
+    let z0 : i ≡ i + 0 = grind in
+    pick-go xs E (eqb i k) i nd _ _ (ap E z0 ∙ h 0 (grind)) (pick-fixed xs E ks (suc i) ns h') (pick-fixed xs E (k ∷ ks) (suc i) ns h')
+
+unfoldable pub knowns : Known → Known → List At → Known
+knowns X t [] = t
+knowns X t (a ∷ as_) = knowns X (put DEEP t a.i (nknown X t a.nd)) as_
+
+pub knowns-is : (X t : Known) (as_ : List At) (xs E : ℕ → ℕ) → Knows X xs → Fixed xs E as_ → Knows t E → Knows (knowns X t as_) E
+unfolding knowns Fixed
+knowns-is X t [] xs E p f q = q
+knowns-is X t (a ∷ as_) xs E p f q = knowns-is X (put DEEP t a.i (nknown X t a.nd)) as_ xs E p f.1
+    (unfold Knows in λ j. to (knows-put DEEP t a.i (nknown X t a.nd) E (E a.i) q
+        (to (nknown-is X t a.nd xs E p q) refl (sym f.0)) j) refl (at_key E j a.i (eqb j a.i) refl))
 
 -- ---- one clock of a system, and many
 
--- what is known of the step circuit's inputs in the next clock: C of the inputs proper, t of the nodes in this one
-unfoldable pub regs_known : List Reg → Known → Known → Known
+-- a register that matters: input k, next value node nx
+pub record Carry : Type 0 where
+  pub k : ℕ
+  pub nx : ℕ
+
+pub record Part : Type 0 where
+  pub as_ : List At
+  pub cs : List Carry
+
+unfoldable pub carries_ok : List Reg → List Carry → Bool
+carries_ok rs [] = true
+carries_ok rs (c ∷ cs) = isreg rs c.k && (eqb (rnx rs c.k) c.nx && carries_ok rs cs)
+
+unfoldable pub regs_known : List Carry → Known → Known → Known
 regs_known [] C t = C
 regs_known (r ∷ rs) C t = put DEEP (regs_known rs C t) r.k (get t r.nx)
 
-pub regs-known-is : (rs : List Reg) (C t : Known) (e x : ℕ → ℕ) → Knows C x → Knows t e
-    → Knows (regs_known rs C t) (mix rs (λ k. e (rnx rs k)) x)
-unfolding regs_known mix isreg rnx Knows
-regs-known-is [] C t e x p q j = p j
-regs-known-is (r ∷ rs) C t e x p q j = to (knows-put DEEP (regs_known rs C t) r.k (get t r.nx) (mix rs (λ k. e (rnx rs k)) x) (e r.nx)
-    (regs-known-is rs C t e x p q) (q r.nx) j) refl (grind)
+pub regs-known-is : (S : Sys) (cs : List Carry) (C t : Known) (σ x y : ℕ → ℕ) → carries_ok S.rs cs ≡ true
+    → Knows C (mix S.rs (next S σ x) y) → Knows t (eval S.ns (mix S.rs σ x)) → Knows (regs_known cs C t) (mix S.rs (next S σ x) y)
+unfolding regs_known carries_ok Knows
+regs-known-is S [] C t σ x y o p q j = p j
+regs-known-is S (r ∷ cs) C t σ x y o p q j =
+    let f : ℕ → ℕ = mix S.rs (next S σ x) y in
+    let w : r.nx ≡ rnx S.rs r.k = grind in
+    let u : eval S.ns (mix S.rs σ x) (rnx S.rs r.k) ≡ f r.k = unfold mix next in grind in
+    let v : eval S.ns (mix S.rs σ x) r.nx ≡ f r.k = ap (eval S.ns (mix S.rs σ x)) w ∙ u in
+    to (knows-put DEEP (regs_known cs C t) r.k (get t r.nx) f (f r.k) (regs-known-is S cs C t σ x y (grind) p q) (to (q r.nx) refl v) j)
+      refl (at_key f j r.k (eqb j r.k) refl)
 
-unfoldable pub step_known : Sys → Known → Known → Known
-step_known S C X = regs_known S.rs C (knowns X 0 leaf S.ns)
+unfoldable pub step_known : Part → Known → Known → Known
+step_known P C X = regs_known P.cs C (knowns X leaf P.as_)
 
-pub step-known-is : (S : Sys) (C X : Known) (σ x y : ℕ → ℕ) → Knows X (mix S.rs σ x) → Knows C y
-    → Knows (step_known S C X) (mix S.rs (next S σ x) y)
-unfolding step_known next eval
-step-known-is S C X σ x y p q = regs-known-is S.rs C (knowns X 0 leaf S.ns) (eval S.ns (mix S.rs σ x)) y q
-    (unfold eval in knowns-is X leaf 0 S.ns (mix S.rs σ x) (λ j. 0) p (knows-leaf (λ j. 0)))
+pub part_of : Sys → List ℕ → List Carry → Part
+part_of S keep cs = record { as_ = pick keep 0 S.ns; cs = cs }
+
+pub part_ok : Sys → List Carry → Bool
+part_ok S cs = wf 0 S.ns && carries_ok S.rs cs
+
+part-fixed : (S : Sys) (keep : List ℕ) (xs : ℕ → ℕ) → wf 0 S.ns ≡ true → Fixed xs (eval S.ns xs) (pick keep 0 S.ns)
+part-fixed S keep xs w = pick-fixed xs (eval S.ns xs) keep 0 S.ns (λ j l. unfold eval in evals-fix xs 0 (λ k. 0) S.ns j w l)
+
+pub step-known-is : (S : Sys) (keep : List ℕ) (cs : List Carry) (C X : Known) (σ x y : ℕ → ℕ) → part_ok S cs ≡ true
+    → Knows X (mix S.rs σ x) → Knows C (mix S.rs (next S σ x) y) → Knows (step_known (part_of S keep cs) C X) (mix S.rs (next S σ x) y)
+unfolding step_known part_ok part_of
+step-known-is S keep cs C X σ x y o p q = regs-known-is S cs C (knowns X leaf (pick keep 0 S.ns)) σ x y (grind) q
+    (knowns-is X leaf (pick keep 0 S.ns) (mix S.rs σ x) (eval S.ns (mix S.rs σ x)) p (part-fixed S keep (mix S.rs σ x) (grind)) (knows-leaf _))
 
 -- what is known of input k (a register or not) in each of n clocks
-unfoldable pub trace : Sys → Known → ℕ → ℕ → Known → List Tv
-trace S C k zero X = []
-trace S C k (suc n) X = get X k ∷ trace S C k n (step_known S C X)
+unfoldable pub trace : Part → Known → ℕ → ℕ → Known → List Tv
+trace P C k zero X = []
+trace P C k (suc n) X = get X k ∷ trace P C k n (step_known P C X)
 
 unfoldable pub nth : List Tv → ℕ → Tv
 nth [] t = un
@@ -447,13 +567,16 @@ unfolding run
 later S σ xs zero = refl
 later S σ xs (suc t) = ap (λ r. next S r (xs (suc t))) (later S σ xs t)
 
-pub knows-run : (S : Sys) (C X : Known) (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) → Knows X (mix S.rs σ (xs 0)) → ((t : ℕ) → Knows C (xs t))
-    → (n k t : ℕ) → Is (nth (trace S C k n X) t) (mix S.rs (run S σ xs t) (xs t) k)
+pub knows-run : (S : Sys) (keep : List ℕ) (cs : List Carry) (C X : Known) (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) → part_ok S cs ≡ true
+    → Knows X (mix S.rs σ (xs 0)) → ((t : ℕ) (r : ℕ → ℕ) → Knows C (mix S.rs r (xs t)))
+    → (n k t : ℕ) → Is (nth (trace (part_of S keep cs) C k n X) t) (mix S.rs (run S σ xs t) (xs t) k)
 unfolding trace nth
-knows-run S C X σ xs p q zero k t = unfold Is in refl
-knows-run S C X σ xs p q (suc n) k zero = unfold run Knows in p k
-knows-run S C X σ xs p q (suc n) k (suc t) = subst (λ r. Is (nth (trace S C k n (step_known S C X)) t) (mix S.rs r (xs (suc t)) k)) (sym (later S σ xs t))
-    (knows-run S C (step_known S C X) (next S σ (xs 0)) (λ j. xs (suc j)) (step-known-is S C X σ (xs 0) (xs 1) p (q 1)) (λ j. q (suc j)) n k t)
+knows-run S keep cs C X σ xs o p q zero k t = unfold Is in refl
+knows-run S keep cs C X σ xs o p q (suc n) k zero = unfold run Knows in p k
+knows-run S keep cs C X σ xs o p q (suc n) k (suc t) =
+    subst (λ r. Is (nth (trace (part_of S keep cs) C k n (step_known (part_of S keep cs) C X)) t) (mix S.rs r (xs (suc t)) k)) (sym (later S σ xs t))
+    (knows-run S keep cs C (step_known (part_of S keep cs) C X) (next S σ (xs 0)) (λ j. xs (suc j)) o
+      (step-known-is S keep cs C X σ (xs 0) (xs 1) o p (q 1 (next S σ (xs 0)))) (λ j. q (suc j)) n k t)
 
 -- ---- lists of what is known, for statements
 
@@ -469,10 +592,6 @@ All (a ∷ fs) f = Is a.v (f a.k) × All fs f
 unfoldable pub known_of : List Fact → Known → Known
 known_of [] C = C
 known_of (a ∷ fs) C = put DEEP (known_of fs C) a.k a.v
-
-at_key : (f : ℕ → ℕ) (j k : ℕ) (b : Bool) → eqb j k ≡ b → cond b (f k) (f j) ≡ f j
-at_key f j k true e = let z : k ≡ j = grind in ap f z
-at_key f j k false e = refl
 
 pub known-of-is : (fs : List Fact) (C : Known) (f : ℕ → ℕ) → All fs f → Knows C f → Knows (known_of fs C) f
 unfolding All known_of Knows
@@ -500,11 +619,13 @@ all-inputs rs [] σ x o h = h
 all-inputs rs (a ∷ fs) σ x o h = (to h.0 refl (grind), all-inputs rs fs σ x (grind) h.1)
 
 -- THE THEOREM: from any registers with the facts `entry`, under any inputs that have the facts `quiet` on every clock, input k (a register
--- or not) has on clock t what the evaluation says of it
-pub trace-sound : (S : Sys) (entry quiet : List Fact) → regs_only S.rs entry ≡ true → inputs_only S.rs quiet ≡ true
+-- or not) has on clock t what the evaluation says of it. `keep` and `cs` only say what to evaluate.
+pub trace-sound : (S : Sys) (keep : List ℕ) (cs : List Carry) (entry quiet : List Fact) → part_ok S cs ≡ true
+    → regs_only S.rs entry ≡ true → inputs_only S.rs quiet ≡ true
     → (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) → All entry σ → ((t : ℕ) → All quiet (xs t)) → (n k t : ℕ)
-    → Is (nth (trace S (known_of quiet leaf) k n (known_of entry (known_of quiet leaf))) t) (mix S.rs (run S σ xs t) (xs t) k)
-trace-sound S entry quiet re iq σ xs h q n k t = knows-run S (known_of quiet leaf) (known_of entry (known_of quiet leaf)) σ xs
-    (known-of-is entry (known_of quiet leaf) (mix S.rs σ (xs 0)) (all-regs S.rs entry σ (xs 0) re h)
-      (known-of-is quiet leaf (mix S.rs σ (xs 0)) (all-inputs S.rs quiet σ (xs 0) iq (q 0)) (knows-leaf _)))
-    (λ j. known-of-is quiet leaf (xs j) (q j) (knows-leaf _)) n k t
+    → Is (nth (trace (part_of S keep cs) (known_of quiet leaf) k n (known_of entry (known_of quiet leaf))) t) (mix S.rs (run S σ xs t) (xs t) k)
+trace-sound S keep cs entry quiet o re iq σ xs h q n k t =
+    let base : (t : ℕ) (r : ℕ → ℕ) → Knows (known_of quiet leaf) (mix S.rs r (xs t)) =
+        λ t r. known-of-is quiet leaf (mix S.rs r (xs t)) (all-inputs S.rs quiet r (xs t) iq (q t)) (knows-leaf _) in
+    knows-run S keep cs (known_of quiet leaf) (known_of entry (known_of quiet leaf)) σ xs o
+      (known-of-is entry (known_of quiet leaf) (mix S.rs σ (xs 0)) (all-regs S.rs entry σ (xs 0) re h) (base 0 σ)) base n k t
