@@ -6,3 +6,4 @@ pub mod Gates
 pub mod Blast
 pub mod Circuit
 pub mod Seq
+pub mod Tern

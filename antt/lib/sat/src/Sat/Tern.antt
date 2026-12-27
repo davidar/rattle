@@ -1,0 +1,510 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Ternary evaluation of a circuit, proved sound (symbolic trajectory evaluation): each node gets what is known of
+-- its value, all of it, some digits, or nothing, and one evaluation then speaks about every value of what is not
+-- known. For a system (sat.Sat.Seq) that starts in any state agreeing with a list of known registers, under any
+-- inputs agreeing with a list of known inputs, `trace-sound` gives what is known of a register at each clock. No
+-- solver and no certificate: the kernel evaluates. Bounded, and incomplete: what is unknown spreads.
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from native.Bits use
+    bit_not, bit_not-lt-two-pow, bit_or-lt-two-pow, bit_xor-lt-two-pow, bit_and-le_left, bit_and-le_right, eq_of_test_bit-eq, mul-two-pow-lt-two-pow,
+    test_bit, test_bit-bit_and, test_bit-bit_not, test_bit-bit_or, test_bit-bit_xor, test_bit-div-two-pow, test_bit-mod-two-pow,
+    test_bit-mul-two-pow, test_bit-two-pow-sub-one, test_bit_of_lt-two-pow, two-pow-pos, zero-test_bit
+from native.Nat use div-one, mod-lt
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from sat.Sat.Circuit use
+    Node, add, band, bnot, bor, bxor, concat, const, eq, eval, evals, input, ite, nval, set, slice, sub, ult
+from sat.Sat.Seq use Reg, Sys, isreg, mix, next, rnx, run
+
+-- what is known of a number: nothing; below 2 ^ w, the digits of z are 0 and those of o are 1; exactly v (w is only
+-- a note of the width)
+pub data Tv : Type 0 where
+  un : Tv
+  pt : ℕ → ℕ → ℕ → Tv
+  ex : ℕ → ℕ → Tv
+
+pub Digits : ℕ → ℕ → ℕ → Type 0
+Digits z o x = (i : ℕ) → (test_bit z i ≡ true → test_bit x i ≡ false) × (test_bit o i ≡ true → test_bit x i ≡ true)
+
+unfoldable pub Is : Tv → ℕ → Type 0
+Is un x = zero ≡ zero
+Is (pt w z o) x = (x < 2 ^ w) × Digits z o x
+Is (ex w v) x = x ≡ v
+
+unfoldable pub zeros : Tv → ℕ
+zeros un = 0
+zeros (pt w z o) = z
+zeros (ex w v) = bit_not w v
+
+unfoldable pub ones_of : Tv → ℕ
+ones_of un = 0
+ones_of (pt w z o) = o
+ones_of (ex w v) = v
+
+unfoldable pub wid : Tv → ℕ
+wid un = 0
+wid (pt w z o) = w
+wid (ex w v) = w
+
+-- known to be below 2 ^ w
+unfoldable pub fits : ℕ → Tv → Bool
+fits w un = false
+fits w (pt u z o) = leb u w
+fits w (ex u v) = ltb v (2 ^ w)
+
+pub digits : (t : Tv) (x : ℕ) → Is t x → Digits (zeros t) (ones_of t) x
+unfolding Is zeros ones_of Digits
+digits un x h i = (λ a. grind (zero-test_bit i), λ a. grind (zero-test_bit i))
+digits (pt w z o) x h i = h.1 i
+digits (ex w v) x h i = (λ a. grind (test_bit-bit_not w v i), λ a. grind)
+
+pub fits-lt : (w : ℕ) (t : Tv) (x : ℕ) → Is t x → fits w t ≡ true → x < 2 ^ w
+unfolding Is fits
+fits-lt w un x h f = grind
+fits-lt w (pt u z o) x h f = grind (native.Bits.two-pow-le-two-pow u w)
+fits-lt w (ex u v) x h f = grind
+
+-- all digits known: exact
+unfoldable pub fin : Bool → ℕ → ℕ → ℕ → Tv
+fin b w z o = cond b (cond (eqb (bit_or z o) (2 ^ w - 1)) (ex w o) (pt w z o)) un
+
+full : (w z o x : ℕ) → x < 2 ^ w → Digits z o x → bit_or z o ≡ 2 ^ w - 1 → x ≡ o
+unfolding Digits
+full w z o x l d e = eq_of_test_bit-eq x o (λ i.
+    let a : (test_bit z i || test_bit o i) ≡ ltb i w = grind (test_bit-bit_or z o i, test_bit-two-pow-sub-one w i) in
+    grind (a, (d i).0, (d i).1, test_bit_of_lt-two-pow w x i l))
+
+fin-go : (w z o x : ℕ) (c : Bool) → eqb (bit_or z o) (2 ^ w - 1) ≡ c → x < 2 ^ w → Digits z o x → Is (cond c (ex w o) (pt w z o)) x
+unfolding Is
+fin-go w z o x true e l d = full w z o x l d (grind)
+fin-go w z o x false e l d = (l, d)
+
+pub fin-is : (b : Bool) (w z o x : ℕ) → (b ≡ true → x < 2 ^ w) → Digits z o x → Is (fin b w z o) x
+unfolding Is fin
+fin-is true w z o x l d = fin-go w z o x _ refl (l refl) d
+fin-is false w z o x l d = refl
+
+-- ---- the operators. Where both arguments are exact, compute.
+
+unfoldable pub ex2 : (ℕ → ℕ → ℕ) → ℕ → Tv → Tv → Tv → Tv
+ex2 f w (ex u a) (ex v b) d = ex w (f a b)
+ex2 f w (ex u a) un d = d
+ex2 f w (ex u a) (pt v y n) d = d
+ex2 f w un b d = d
+ex2 f w (pt v y n) b d = d
+
+pub ex2-is : (f : ℕ → ℕ → ℕ) (w : ℕ) (a b d : Tv) (x y : ℕ) → Is a x → Is b y → Is d (f x y) → Is (ex2 f w a b d) (f x y)
+unfolding Is ex2
+ex2-is f w (ex u a) (ex v b) d x y p q r = grind
+ex2-is f w (ex u a) un d x y p q r = r
+ex2-is f w (ex u a) (pt v m n) d x y p q r = r
+ex2-is f w un b d x y p q r = r
+ex2-is f w (pt v m n) b d x y p q r = r
+
+unfoldable pub tand : ℕ → Tv → Tv → Tv
+tand w a b = ex2 bit_and w a b
+    (fin (fits w a || fits w b) w (bit_or (zeros a) (zeros b)) (bit_and (ones_of a) (ones_of b)))
+
+pub tand-is : (w : ℕ) (a b : Tv) (x y : ℕ) → Is a x → Is b y → Is (tand w a b) (bit_and x y)
+unfolding tand Digits
+tand-is w a b x y p q = ex2-is bit_and w a b _ x y p q (fin-is _ w _ _ _
+    (λ e. grind (fits-lt w a x p, fits-lt w b y q, bit_and-le_left x y, bit_and-le_right x y))
+    (λ i. let c = digits a x p i in let d = digits b y q i in
+      (λ e. grind (c.0, d.0, test_bit-bit_or (zeros a) (zeros b) i, test_bit-bit_and x y i),
+       λ e. grind (c.1, d.1, test_bit-bit_and (ones_of a) (ones_of b) i, test_bit-bit_and x y i))))
+
+unfoldable pub tor : ℕ → Tv → Tv → Tv
+tor w a b = ex2 bit_or w a b
+    (fin (fits w a && fits w b) w (bit_and (zeros a) (zeros b)) (bit_or (ones_of a) (ones_of b)))
+
+pub tor-is : (w : ℕ) (a b : Tv) (x y : ℕ) → Is a x → Is b y → Is (tor w a b) (bit_or x y)
+unfolding tor Digits
+tor-is w a b x y p q = ex2-is bit_or w a b _ x y p q (fin-is _ w _ _ _
+    (λ e. bit_or-lt-two-pow w x y (fits-lt w a x p (grind)) (fits-lt w b y q (grind)))
+    (λ i. let c = digits a x p i in let d = digits b y q i in
+      (λ e. grind (c.0, d.0, test_bit-bit_and (zeros a) (zeros b) i, test_bit-bit_or x y i),
+       λ e. grind (c.1, d.1, test_bit-bit_or (ones_of a) (ones_of b) i, test_bit-bit_or x y i))))
+
+unfoldable pub txor : ℕ → Tv → Tv → Tv
+txor w a b = ex2 bit_xor w a b
+    (fin (fits w a && fits w b) w (bit_or (bit_and (zeros a) (zeros b)) (bit_and (ones_of a) (ones_of b)))
+      (bit_or (bit_and (zeros a) (ones_of b)) (bit_and (ones_of a) (zeros b))))
+
+pub txor-is : (w : ℕ) (a b : Tv) (x y : ℕ) → Is a x → Is b y → Is (txor w a b) (bit_xor x y)
+unfolding txor Digits
+txor-is w a b x y p q = ex2-is bit_xor w a b _ x y p q (fin-is _ w _ _ _
+    (λ e. bit_xor-lt-two-pow w x y (fits-lt w a x p (grind)) (fits-lt w b y q (grind)))
+    (λ i. let c = digits a x p i in let d = digits b y q i in
+      let za = zeros a in let zb = zeros b in let oa = ones_of a in let ob = ones_of b in
+      (λ e. grind (c.0, d.0, c.1, d.1, test_bit-bit_or (bit_and za zb) (bit_and oa ob) i, test_bit-bit_and za zb i, test_bit-bit_and oa ob i,
+              test_bit-bit_xor x y i),
+       λ e. grind (c.0, d.0, c.1, d.1, test_bit-bit_or (bit_and za ob) (bit_and oa zb) i, test_bit-bit_and za ob i, test_bit-bit_and oa zb i,
+              test_bit-bit_xor x y i))))
+
+unfoldable pub tnot : ℕ → Tv → Tv
+tnot w (ex u v) = ex w (bit_not w v)
+tnot w un = fin true w 0 0
+tnot w (pt u z o) = fin true w o (z % 2 ^ w)
+
+nothing : (x : ℕ) → Digits 0 0 x
+unfolding Digits
+nothing x i = (λ e. grind (zero-test_bit i), λ e. grind (zero-test_bit i))
+
+pub tnot-is : (w : ℕ) (a : Tv) (x : ℕ) → Is a x → Is (tnot w a) (bit_not w x)
+unfolding tnot Is Digits
+tnot-is w (ex u v) x p = grind
+tnot-is w un x p = fin-is true w 0 0 _ (λ e. bit_not-lt-two-pow w x) (nothing _)
+tnot-is w (pt u z o) x p = fin-is true w o (z % 2 ^ w) _ (λ e. bit_not-lt-two-pow w x)
+    (λ i. let c = p.1 i in
+      (λ e. grind (c.1, test_bit-bit_not w x i), λ e. grind (c.0, test_bit-mod-two-pow w z i, test_bit-bit_not w x i)))
+
+-- either: what both agree on
+unfoldable pub meet : ℕ → Tv → Tv → Tv
+meet w a b = fin (fits w a && fits w b) w (bit_and (zeros a) (zeros b)) (bit_and (ones_of a) (ones_of b))
+
+meet-l : (w : ℕ) (a b : Tv) (x : ℕ) → Is a x → Is (meet w a b) x
+unfolding meet Digits
+meet-l w a b x p = fin-is _ w _ _ x (λ e. fits-lt w a x p (grind))
+    (λ i. let c = digits a x p i in
+      (λ e. grind (c.0, test_bit-bit_and (zeros a) (zeros b) i), λ e. grind (c.1, test_bit-bit_and (ones_of a) (ones_of b) i)))
+
+meet-r : (w : ℕ) (a b : Tv) (y : ℕ) → Is b y → Is (meet w a b) y
+unfolding meet Digits
+meet-r w a b y q = fin-is _ w _ _ y (λ e. fits-lt w b y q (grind))
+    (λ i. let d = digits b y q i in
+      (λ e. grind (d.0, test_bit-bit_and (zeros a) (zeros b) i), λ e. grind (d.1, test_bit-bit_and (ones_of a) (ones_of b) i)))
+
+unfoldable pub tite : ℕ → Tv → Tv → Tv → Tv
+tite w (ex u v) a b = cond (eqb v 0) b a
+tite w un a b = meet w a b
+tite w (pt u z o) a b = meet w a b
+
+arm : (w : ℕ) (a b : Tv) (x y : ℕ) (k : Bool) → Is a x → Is b y → Is (meet w a b) (cond k y x)
+arm w a b x y true p q = meet-r w a b y q
+arm w a b x y false p q = meet-l w a b x p
+
+exact : (a b : Tv) (x y : ℕ) (k : Bool) → Is a x → Is b y → Is (cond k b a) (cond k y x)
+exact a b x y true p q = q
+exact a b x y false p q = p
+
+pub tite-is : (w : ℕ) (c a b : Tv) (v x y : ℕ) → Is c v → Is a x → Is b y → Is (tite w c a b) (cond (eqb v 0) y x)
+unfolding tite Is
+tite-is w (ex u k) a b v x y r p q = subst (λ j. Is (cond (eqb k 0) b a) (cond (eqb j 0) y x)) (sym r) (exact a b x y (eqb k 0) p q)
+tite-is w un a b v x y r p q = arm w a b x y (eqb v 0) p q
+tite-is w (pt u z o) a b v x y r p q = arm w a b x y (eqb v 0) p q
+
+unfoldable pub tslice : Tv → ℕ → ℕ → Tv
+tslice (ex w v) l n = ex n (v / 2 ^ l % 2 ^ n)
+tslice un l n = fin true n 0 0
+tslice (pt w z o) l n = fin true n (z / 2 ^ l % 2 ^ n) (o / 2 ^ l % 2 ^ n)
+
+pub tslice-is : (a : Tv) (l n x : ℕ) → Is a x → Is (tslice a l n) (x / 2 ^ l % 2 ^ n)
+unfolding tslice Is Digits
+tslice-is (ex w v) l n x p = grind
+tslice-is un l n x p = fin-is true n 0 0 _ (λ e. mod-lt (x / 2 ^ l) (two-pow-pos n)) (nothing _)
+tslice-is (pt w z o) l n x p = fin-is true n _ _ _ (λ e. mod-lt (x / 2 ^ l) (two-pow-pos n))
+    (λ i. let c = p.1 (l + i) in
+      let r = test_bit-mod-two-pow n (x / 2 ^ l) i in let s = test_bit-div-two-pow l x i in
+      (λ e. grind (c.0, r, s, test_bit-mod-two-pow n (z / 2 ^ l) i, test_bit-div-two-pow l z i),
+       λ e. grind (c.1, r, s, test_bit-mod-two-pow n (o / 2 ^ l) i, test_bit-div-two-pow l o i)))
+
+unfoldable pub tconcat : ℕ → Tv → Tv → Tv
+tconcat wb a b = ex2 (λ x y. bit_or (x * 2 ^ wb) (y % 2 ^ wb)) (wid a + wb) a b
+    (fin (fits (wid a) a) (wid a + wb) (bit_or (zeros a * 2 ^ wb) (zeros b % 2 ^ wb)) (bit_or (ones_of a * 2 ^ wb) (ones_of b % 2 ^ wb)))
+
+joined : (wb x y i : ℕ) → test_bit (bit_or (x * 2 ^ wb) (y % 2 ^ wb)) i ≡ ((leb wb i && test_bit x (i - wb)) || (ltb i wb && test_bit y i))
+joined wb x y i = grind (test_bit-bit_or (x * 2 ^ wb) (y % 2 ^ wb) i, test_bit-mul-two-pow wb x i, test_bit-mod-two-pow wb y i)
+
+pub tconcat-is : (wb : ℕ) (a b : Tv) (x y : ℕ) → Is a x → Is b y → Is (tconcat wb a b) (bit_or (x * 2 ^ wb) (y % 2 ^ wb))
+unfolding tconcat Digits
+tconcat-is wb a b x y p q = ex2-is (λ m n. bit_or (m * 2 ^ wb) (n % 2 ^ wb)) (wid a + wb) a b _ x y p q (fin-is _ (wid a + wb) _ _ _
+    (λ e. bit_or-lt-two-pow (wid a + wb) (x * 2 ^ wb) (y % 2 ^ wb)
+      (mul-two-pow-lt-two-pow (wid a) wb (wid a + wb) x (fits-lt (wid a) a x p e) (grind))
+      (grind (mod-lt y (two-pow-pos wb), native.Bits.two-pow-le-two-pow wb (wid a + wb))))
+    (λ i. let c = digits a x p (i - wb) in let d = digits b y q i in let j = joined wb x y i in
+      (λ e. grind (c.0, d.0, j, joined wb (zeros a) (zeros b) i),
+       λ e. grind (c.1, d.1, j, joined wb (ones_of a) (ones_of b) i))))
+
+digit : (k : Bool) → Is (pt 1 0 0) (cond k 1 0)
+unfolding Is
+digit true = (grind, nothing 1)
+digit false = (grind, nothing 0)
+
+unfoldable pub teq : Tv → Tv → Tv
+teq a b = ex2 (λ x y. cond (eqb x y) 1 0) 1 a b
+    (cond (eqb (bit_or (bit_and (zeros a) (ones_of b)) (bit_and (ones_of a) (zeros b))) 0) (pt 1 0 0) (ex 1 0))
+
+clash : (a b : Tv) (x : ℕ) → Is a x → Is b x → bit_or (bit_and (zeros a) (ones_of b)) (bit_and (ones_of a) (zeros b)) ≡ 0
+unfolding Digits
+clash a b x p q = eq_of_test_bit-eq _ 0 (λ i. let c = digits a x p i in let d = digits b x q i in
+    let m = bit_and (zeros a) (ones_of b) in let n = bit_and (ones_of a) (zeros b) in
+    grind (c.0, c.1, d.0, d.1, test_bit-bit_or m n i, test_bit-bit_and (zeros a) (ones_of b) i, test_bit-bit_and (ones_of a) (zeros b) i,
+      zero-test_bit i))
+
+same : (a b : Tv) (x y : ℕ) (r : Bool) → Is a x → Is b y → eqb (bit_or (bit_and (zeros a) (ones_of b)) (bit_and (ones_of a) (zeros b))) 0 ≡ false
+    → eqb x y ≡ r → Is (ex 1 0) (cond r 1 0)
+same a b x y true p q e r = unfold Is in let z : y ≡ x = grind in grind (clash a b x p (subst (Is b) z q))
+same a b x y false p q e r = unfold Is in refl
+differ : (a b : Tv) (x y : ℕ) (k : Bool) → Is a x → Is b y → eqb (bit_or (bit_and (zeros a) (ones_of b)) (bit_and (ones_of a) (zeros b))) 0 ≡ k
+    → Is (cond k (pt 1 0 0) (ex 1 0)) (cond (eqb x y) 1 0)
+differ a b x y true p q e = digit (eqb x y)
+differ a b x y false p q e = same a b x y (eqb x y) p q e refl
+
+pub teq-is : (a b : Tv) (x y : ℕ) → Is a x → Is b y → Is (teq a b) (cond (eqb x y) 1 0)
+unfolding teq
+teq-is a b x y p q = ex2-is (λ m n. cond (eqb m n) 1 0) 1 a b _ x y p q (differ a b x y _ p q refl)
+
+unfoldable pub tult : Tv → Tv → Tv
+tult a b = ex2 (λ x y. cond (ltb x y) 1 0) 1 a b (pt 1 0 0)
+
+pub tult-is : (a b : Tv) (x y : ℕ) → Is a x → Is b y → Is (tult a b) (cond (ltb x y) 1 0)
+unfolding tult
+tult-is a b x y p q = ex2-is (λ m n. cond (ltb m n) 1 0) 1 a b _ x y p q (digit (ltb x y))
+
+unfoldable pub tarith : (ℕ → ℕ → ℕ) → ℕ → Tv → Tv → Tv
+tarith f w a b = ex2 (λ x y. f x y % 2 ^ w) w a b (pt w 0 0)
+
+pub tarith-is : (f : ℕ → ℕ → ℕ) (w : ℕ) (a b : Tv) (x y : ℕ) → Is a x → Is b y → Is (tarith f w a b) (f x y % 2 ^ w)
+unfolding tarith
+tarith-is f w a b x y p q = ex2-is (λ m n. f m n % 2 ^ w) w a b _ x y p q (unfold Is in (mod-lt (f x y) (two-pow-pos w), nothing _))
+
+-- ---- what is known of a function from numbers: a trie. Nothing is known where it has no entry.
+
+pub data Known : Type 0 where
+  leaf : Known
+  node : Tv → Known → Known → Known
+
+unfoldable pub get : Known → ℕ → Tv
+get leaf k = un
+get (node v l r) k = cond (eqb k 0) v (cond (eqb (k % 2) 1) (get l (k / 2)) (get r (k / 2 - 1)))
+
+-- the first argument bounds the depth; an entry that would lie deeper is forgotten, with all that is beside it
+unfoldable pub put : ℕ → Known → ℕ → Tv → Known
+put zero t k v = leaf
+put (suc n) leaf k v = cond (eqb k 0) (node v leaf leaf)
+    (cond (eqb (k % 2) 1) (node un (put n leaf (k / 2) v) leaf) (node un leaf (put n leaf (k / 2 - 1) v)))
+put (suc n) (node w l r) k v = cond (eqb k 0) (node v l r)
+    (cond (eqb (k % 2) 1) (node w (put n l (k / 2) v) r) (node w l (put n r (k / 2 - 1) v)))
+
+pub Knows : Known → (ℕ → ℕ) → Type 0
+Knows t f = (j : ℕ) → Is (get t j) (f j)
+
+pub knows-leaf : (f : ℕ → ℕ) → Knows leaf f
+unfolding Knows get Is
+knows-leaf f j = refl
+
+-- where a node's subtrees hold its keys
+root : (n : ℕ) (w : Tv) (l r : Known) (k : ℕ) (v : Tv) (j : ℕ) → get (put (suc n) (node w l r) k v) j ≡
+    cond (eqb k 0) (cond (eqb j 0) v (get (node w l r) j))
+      (cond (eqb j 0) w (cond (eqb (k % 2) 1)
+        (cond (eqb (j % 2) 1) (get (put n l (k / 2) v) (j / 2)) (get r (j / 2 - 1)))
+        (cond (eqb (j % 2) 1) (get l (j / 2)) (get (put n r (k / 2 - 1) v) (j / 2 - 1)))))
+unfolding get put
+root n w l r k v j = grind_qf
+
+below : (w : Tv) (l r : Known) (j : ℕ) → get (node w l r) j ≡ cond (eqb j 0) w (cond (eqb (j % 2) 1) (get l (j / 2)) (get r (j / 2 - 1)))
+unfolding get
+below w l r j = refl
+
+knows-left : (w : Tv) (l r : Known) (f : ℕ → ℕ) → Knows (node w l r) f → Knows l (λ m. f (m * 2 + 1))
+unfolding Knows
+knows-left w l r f h m = subst (λ t. Is t (f (m * 2 + 1))) (below w l r (m * 2 + 1) ∙ grind) (h (m * 2 + 1))
+knows-right : (w : Tv) (l r : Known) (f : ℕ → ℕ) → Knows (node w l r) f → Knows r (λ m. f (m * 2 + 2))
+unfolding Knows
+knows-right w l r f h m = subst (λ t. Is t (f (m * 2 + 2))) (below w l r (m * 2 + 2) ∙ grind) (h (m * 2 + 2))
+
+to : {t u : Tv} {x y : ℕ} → Is t x → t ≡ u → x ≡ y → Is u y
+to {t} {u} {x} {y} h p q = subst (λ z. Is u z) q (subst (λ z. Is z x) p h)
+
+-- one entry more, where it is stored, given the same for the two subtrees
+place : (n : ℕ) (w : Tv) (l r : Known) (k : ℕ) (v : Tv) (f : ℕ → ℕ) (x : ℕ) → Knows (node w l r) f → Is v x
+    → ((m : ℕ) → Is (get (put n l (k / 2) v) m) (cond (eqb m (k / 2)) x (f (m * 2 + 1))))
+    → ((m : ℕ) → Is (get (put n r (k / 2 - 1) v) m) (cond (eqb m (k / 2 - 1)) x (f (m * 2 + 2))))
+    → (j : ℕ) (a b c d : Bool) → eqb k 0 ≡ a → eqb (k % 2) 1 ≡ b → eqb j 0 ≡ c → eqb (j % 2) 1 ≡ d
+    → Is (get (put (suc n) (node w l r) k v) j) (cond (eqb j k) x (f j))
+unfolding Knows
+place n w l r k v f x h p il ir j true b true d ea eb ec ed =
+    let q : v ≡ get (put (suc n) (node w l r) k v) j = grind (root n w l r k v j, ea, ec) in to p q (grind)
+place n w l r k v f x h p il ir j true b false d ea eb ec ed =
+    let q : get (node w l r) j ≡ get (put (suc n) (node w l r) k v) j = grind (root n w l r k v j, ea, ec) in to (h j) q (grind)
+place n w l r k v f x h p il ir j false b true d ea eb ec ed =
+    let q : get (node w l r) j ≡ get (put (suc n) (node w l r) k v) j = grind (root n w l r k v j, below w l r j, ea, ec) in to (h j) q (grind)
+place n w l r k v f x h p il ir j false true false true ea eb ec ed =
+    let z : j / 2 * 2 + 1 ≡ j = grind in
+    let q : get (put n l (k / 2) v) (j / 2) ≡ get (put (suc n) (node w l r) k v) j = grind (root n w l r k v j, ea, eb, ec, ed) in
+    to (il (j / 2)) q (grind (ap f z))
+place n w l r k v f x h p il ir j false true false false ea eb ec ed =
+    let q : get (node w l r) j ≡ get (put (suc n) (node w l r) k v) j = grind (root n w l r k v j, below w l r j, ea, eb, ec, ed) in to (h j) q (grind)
+place n w l r k v f x h p il ir j false false false true ea eb ec ed =
+    let q : get (node w l r) j ≡ get (put (suc n) (node w l r) k v) j = grind (root n w l r k v j, below w l r j, ea, eb, ec, ed) in to (h j) q (grind)
+place n w l r k v f x h p il ir j false false false false ea eb ec ed =
+    let z : (j / 2 - 1) * 2 + 2 ≡ j = grind in
+    let q : get (put n r (k / 2 - 1) v) (j / 2 - 1) ≡ get (put (suc n) (node w l r) k v) j = grind (root n w l r k v j, ea, eb, ec, ed) in
+    to (ir (j / 2 - 1)) q (grind (ap f z))
+
+bare : (f : ℕ → ℕ) → Knows (node un leaf leaf) f
+unfolding Knows
+bare f j = to {t = un} {x = f j} (unfold Is in refl) (sym (below un leaf leaf j ∙ (unfold get in grind))) refl
+
+-- known at k is x, elsewhere what was
+pub knows-put : (n : ℕ) (t : Known) (k : ℕ) (v : Tv) (f : ℕ → ℕ) (x : ℕ) → Knows t f → Is v x
+    → (j : ℕ) → Is (get (put n t k v) j) (cond (eqb j k) x (f j))
+unfolding get put
+knows-put zero t k v f x h p j = unfold Is in refl
+knows-put (suc n) leaf k v f x h p j = place n un leaf leaf k v f x (bare f) p
+    (knows-put n leaf (k / 2) v (λ m. f (m * 2 + 1)) x (knows-leaf _) p) (knows-put n leaf (k / 2 - 1) v (λ m. f (m * 2 + 2)) x (knows-leaf _) p)
+    j _ _ _ _ refl refl refl refl
+knows-put (suc n) (node w l r) k v f x h p j = place n w l r k v f x h p
+    (knows-put n l (k / 2) v (λ m. f (m * 2 + 1)) x (knows-left w l r f h) p) (knows-put n r (k / 2 - 1) v (λ m. f (m * 2 + 2)) x (knows-right w l r f h) p)
+    j _ _ _ _ refl refl refl refl
+
+-- ---- one evaluation of a circuit: X what is known of the inputs, t of the nodes so far
+
+unfoldable pub nknown : Known → Known → Node → Tv
+nknown X t (input w k) = tslice (get X k) 0 w
+nknown X t (const w v) = ex w (v % 2 ^ w)
+nknown X t (bnot w a) = tnot w (get t a)
+nknown X t (band w a b) = tand w (get t a) (get t b)
+nknown X t (bor w a b) = tor w (get t a) (get t b)
+nknown X t (bxor w a b) = txor w (get t a) (get t b)
+nknown X t (ite w c a b) = tite w (get t c) (get t a) (get t b)
+nknown X t (slice a u l) = tslice (get t a) l (u + 1 - l)
+nknown X t (concat wb a b) = tconcat wb (get t a) (get t b)
+nknown X t (eq w a b) = teq (get t a) (get t b)
+nknown X t (ult w a b) = tult (get t a) (get t b)
+nknown X t (add w a b) = tarith (λ x y. x + y) w (get t a) (get t b)
+nknown X t (sub w a b) = tarith (λ x y. x + 2 ^ w - y) w (get t a) (get t b)
+
+pub nknown-is : (X t : Known) (nd : Node) (xs e : ℕ → ℕ) → Knows X xs → Knows t e → Is (nknown X t nd) (nval xs e nd)
+unfolding nknown nval Knows
+nknown-is X t (input w k) xs e p q = to (tslice-is (get X k) 0 w (xs k) (p k)) refl (ap (λ z. z % 2 ^ w) (div-one (xs k)))
+nknown-is X t (const w v) xs e p q = unfold Is in refl
+nknown-is X t (bnot w a) xs e p q = tnot-is w (get t a) (e a) (q a)
+nknown-is X t (band w a b) xs e p q = tand-is w (get t a) (get t b) (e a) (e b) (q a) (q b)
+nknown-is X t (bor w a b) xs e p q = tor-is w (get t a) (get t b) (e a) (e b) (q a) (q b)
+nknown-is X t (bxor w a b) xs e p q = txor-is w (get t a) (get t b) (e a) (e b) (q a) (q b)
+nknown-is X t (ite w c a b) xs e p q = tite-is w (get t c) (get t a) (get t b) (e c) (e a) (e b) (q c) (q a) (q b)
+nknown-is X t (slice a u l) xs e p q = tslice-is (get t a) l (u + 1 - l) (e a) (q a)
+nknown-is X t (concat wb a b) xs e p q = tconcat-is wb (get t a) (get t b) (e a) (e b) (q a) (q b)
+nknown-is X t (eq w a b) xs e p q = teq-is (get t a) (get t b) (e a) (e b) (q a) (q b)
+nknown-is X t (ult w a b) xs e p q = tult-is (get t a) (get t b) (e a) (e b) (q a) (q b)
+nknown-is X t (add w a b) xs e p q = tarith-is (λ x y. x + y) w (get t a) (get t b) (e a) (e b) (q a) (q b)
+nknown-is X t (sub w a b) xs e p q = tarith-is (λ x y. x + 2 ^ w - y) w (get t a) (get t b) (e a) (e b) (q a) (q b)
+
+-- tries this deep hold every number below 2 ^ 32 - 1
+unfoldable pub DEEP : ℕ
+DEEP = 32
+
+unfoldable pub knowns : Known → ℕ → Known → List Node → Known
+knowns X i t [] = t
+knowns X i t (nd ∷ ns) = knowns X (suc i) (put DEEP t i (nknown X t nd)) ns
+
+pub knowns-is : (X t : Known) (i : ℕ) (ns : List Node) (xs e : ℕ → ℕ) → Knows X xs → Knows t e → Knows (knowns X i t ns) (evals xs i e ns)
+unfolding knowns evals
+knowns-is X t i [] xs e p q = q
+knowns-is X t i (nd ∷ ns) xs e p q = knowns-is X (put DEEP t i (nknown X t nd)) (suc i) ns xs (set e i (nval xs e nd)) p
+    (unfold Knows in knows-put DEEP t i (nknown X t nd) e (nval xs e nd) q (nknown-is X t nd xs e p q))
+
+-- ---- one clock of a system, and many
+
+-- what is known of the step circuit's inputs in the next clock: C of the inputs proper, t of the nodes in this one
+unfoldable pub regs_known : List Reg → Known → Known → Known
+regs_known [] C t = C
+regs_known (r ∷ rs) C t = put DEEP (regs_known rs C t) r.k (get t r.nx)
+
+pub regs-known-is : (rs : List Reg) (C t : Known) (e x : ℕ → ℕ) → Knows C x → Knows t e
+    → Knows (regs_known rs C t) (mix rs (λ k. e (rnx rs k)) x)
+unfolding regs_known mix isreg rnx Knows
+regs-known-is [] C t e x p q j = p j
+regs-known-is (r ∷ rs) C t e x p q j = to (knows-put DEEP (regs_known rs C t) r.k (get t r.nx) (mix rs (λ k. e (rnx rs k)) x) (e r.nx)
+    (regs-known-is rs C t e x p q) (q r.nx) j) refl (grind)
+
+unfoldable pub step_known : Sys → Known → Known → Known
+step_known S C X = regs_known S.rs C (knowns X 0 leaf S.ns)
+
+pub step-known-is : (S : Sys) (C X : Known) (σ x y : ℕ → ℕ) → Knows X (mix S.rs σ x) → Knows C y
+    → Knows (step_known S C X) (mix S.rs (next S σ x) y)
+unfolding step_known next eval
+step-known-is S C X σ x y p q = regs-known-is S.rs C (knowns X 0 leaf S.ns) (eval S.ns (mix S.rs σ x)) y q
+    (unfold eval in knowns-is X leaf 0 S.ns (mix S.rs σ x) (λ j. 0) p (knows-leaf (λ j. 0)))
+
+-- what is known of input k (a register or not) in each of n clocks
+unfoldable pub trace : Sys → Known → ℕ → ℕ → Known → List Tv
+trace S C k zero X = []
+trace S C k (suc n) X = get X k ∷ trace S C k n (step_known S C X)
+
+unfoldable pub nth : List Tv → ℕ → Tv
+nth [] t = un
+nth (v ∷ vs) zero = v
+nth (v ∷ vs) (suc t) = nth vs t
+
+-- the first clock, then the rest
+later : (S : Sys) (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) (t : ℕ) → run S σ xs (suc t) ≡ run S (next S σ (xs 0)) (λ j. xs (suc j)) t
+unfolding run
+later S σ xs zero = refl
+later S σ xs (suc t) = ap (λ r. next S r (xs (suc t))) (later S σ xs t)
+
+pub knows-run : (S : Sys) (C X : Known) (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) → Knows X (mix S.rs σ (xs 0)) → ((t : ℕ) → Knows C (xs t))
+    → (n k t : ℕ) → Is (nth (trace S C k n X) t) (mix S.rs (run S σ xs t) (xs t) k)
+unfolding trace nth
+knows-run S C X σ xs p q zero k t = unfold Is in refl
+knows-run S C X σ xs p q (suc n) k zero = unfold run Knows in p k
+knows-run S C X σ xs p q (suc n) k (suc t) = subst (λ r. Is (nth (trace S C k n (step_known S C X)) t) (mix S.rs r (xs (suc t)) k)) (sym (later S σ xs t))
+    (knows-run S C (step_known S C X) (next S σ (xs 0)) (λ j. xs (suc j)) (step-known-is S C X σ (xs 0) (xs 1) p (q 1)) (λ j. q (suc j)) n k t)
+
+-- ---- lists of what is known, for statements
+
+pub record Fact : Type 0 where
+  pub k : ℕ
+  pub v : Tv
+
+-- every fact of the list holds of f
+unfoldable pub All : List Fact → (ℕ → ℕ) → Type 0
+All [] f = zero ≡ zero
+All (a ∷ fs) f = Is a.v (f a.k) × All fs f
+
+unfoldable pub known_of : List Fact → Known → Known
+known_of [] C = C
+known_of (a ∷ fs) C = put DEEP (known_of fs C) a.k a.v
+
+at_key : (f : ℕ → ℕ) (j k : ℕ) (b : Bool) → eqb j k ≡ b → cond b (f k) (f j) ≡ f j
+at_key f j k true e = let z : k ≡ j = grind in ap f z
+at_key f j k false e = refl
+
+pub known-of-is : (fs : List Fact) (C : Known) (f : ℕ → ℕ) → All fs f → Knows C f → Knows (known_of fs C) f
+unfolding All known_of Knows
+known-of-is [] C f h p j = p j
+known-of-is (a ∷ fs) C f h p j = to (knows-put DEEP (known_of fs C) a.k a.v f (f a.k) (known-of-is fs C f h.1 p) h.0 j) refl (at_key f j a.k (eqb j a.k) refl)
+
+-- the facts are about registers
+unfoldable pub regs_only : List Reg → List Fact → Bool
+regs_only rs [] = true
+regs_only rs (a ∷ fs) = isreg rs a.k && regs_only rs fs
+
+-- the facts are about inputs that are no registers
+unfoldable pub inputs_only : List Reg → List Fact → Bool
+inputs_only rs [] = true
+inputs_only rs (a ∷ fs) = cond (isreg rs a.k) false (inputs_only rs fs)
+
+all-regs : (rs : List Reg) (fs : List Fact) (σ x : ℕ → ℕ) → regs_only rs fs ≡ true → All fs σ → All fs (mix rs σ x)
+unfolding regs_only All mix
+all-regs rs [] σ x o h = h
+all-regs rs (a ∷ fs) σ x o h = (to h.0 refl (grind), all-regs rs fs σ x (grind) h.1)
+
+all-inputs : (rs : List Reg) (fs : List Fact) (σ x : ℕ → ℕ) → inputs_only rs fs ≡ true → All fs x → All fs (mix rs σ x)
+unfolding inputs_only All mix
+all-inputs rs [] σ x o h = h
+all-inputs rs (a ∷ fs) σ x o h = (to h.0 refl (grind), all-inputs rs fs σ x (grind) h.1)
+
+-- THE THEOREM: from any registers with the facts `entry`, under any inputs that have the facts `quiet` on every clock, input k (a register
+-- or not) has on clock t what the evaluation says of it
+pub trace-sound : (S : Sys) (entry quiet : List Fact) → regs_only S.rs entry ≡ true → inputs_only S.rs quiet ≡ true
+    → (σ : ℕ → ℕ) (xs : ℕ → ℕ → ℕ) → All entry σ → ((t : ℕ) → All quiet (xs t)) → (n k t : ℕ)
+    → Is (nth (trace S (known_of quiet leaf) k n (known_of entry (known_of quiet leaf))) t) (mix S.rs (run S σ xs t) (xs t) k)
+trace-sound S entry quiet re iq σ xs h q n k t = knows-run S (known_of quiet leaf) (known_of entry (known_of quiet leaf)) σ xs
+    (known-of-is entry (known_of quiet leaf) (mix S.rs σ (xs 0)) (all-regs S.rs entry σ (xs 0) re h)
+      (known-of-is quiet leaf (mix S.rs σ (xs 0)) (all-inputs S.rs quiet σ (xs 0) iq (q 0)) (knows-leaf _)))
+    (λ j. known-of-is quiet leaf (xs j) (q j) (knows-leaf _)) n k t
