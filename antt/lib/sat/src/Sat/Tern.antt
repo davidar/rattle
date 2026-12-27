@@ -19,10 +19,11 @@ from sat.Sat.Circuit use
     Node, add, band, bnot, bor, bxor, concat, const, eq, eval, evals, input, ite, nval, set, slice, sub, ult
 from sat.Sat.Seq use Reg, Sys, evals-below, isreg, mix, next, nlen, rnx, run
 
--- what is known of a number: nothing; below 2 ^ w, the digits of z are 0 and those of o are 1; exactly v (w is only
+-- what is known of a number: nothing; the digits of z are 0 and those of o are 1; below 2 ^ w, and the same of its digits; exactly v (w is only
 -- a note of the width)
 pub data Tv : Type 0 where
   un : Tv
+  dg : ℕ → ℕ → Tv
   pt : ℕ → ℕ → ℕ → Tv
   ex : ℕ → ℕ → Tv
 
@@ -31,45 +32,52 @@ Digits z o x = (i : ℕ) → (test_bit z i ≡ true → test_bit x i ≡ false) 
 
 unfoldable pub Is : Tv → ℕ → Type 0
 Is un x = zero ≡ zero
+Is (dg z o) x = Digits z o x
 Is (pt w z o) x = (x < 2 ^ w) × Digits z o x
 Is (ex w v) x = x ≡ v
 
 unfoldable pub zeros : Tv → ℕ
 zeros un = 0
+zeros (dg z o) = z
 zeros (pt w z o) = z
 zeros (ex w v) = bit_not w v
 
 unfoldable pub ones_of : Tv → ℕ
 ones_of un = 0
+ones_of (dg z o) = o
 ones_of (pt w z o) = o
 ones_of (ex w v) = v
 
 unfoldable pub wid : Tv → ℕ
 wid un = 0
+wid (dg z o) = 0
 wid (pt w z o) = w
 wid (ex w v) = w
 
 -- known to be below 2 ^ w
 unfoldable pub fits : ℕ → Tv → Bool
 fits w un = false
+fits w (dg z o) = false
 fits w (pt u z o) = leb u w
 fits w (ex u v) = ltb v (2 ^ w)
 
 pub digits : (t : Tv) (x : ℕ) → Is t x → Digits (zeros t) (ones_of t) x
 unfolding Is zeros ones_of Digits
 digits un x h i = (λ a. grind (zero-test_bit i), λ a. grind (zero-test_bit i))
+digits (dg z o) x h i = h i
 digits (pt w z o) x h i = h.1 i
 digits (ex w v) x h i = (λ a. grind (test_bit-bit_not w v i), λ a. grind)
 
 pub fits-lt : (w : ℕ) (t : Tv) (x : ℕ) → Is t x → fits w t ≡ true → x < 2 ^ w
 unfolding Is fits
 fits-lt w un x h f = grind
+fits-lt w (dg z o) x h f = grind
 fits-lt w (pt u z o) x h f = grind (native.Bits.two-pow-le-two-pow u w)
 fits-lt w (ex u v) x h f = grind
 
 -- all digits known: exact
 unfoldable pub fin : Bool → ℕ → ℕ → ℕ → Tv
-fin b w z o = cond b (cond (eqb (bit_or z o) (2 ^ w - 1)) (ex w o) (pt w z o)) un
+fin b w z o = cond b (cond (eqb (bit_or z o) (2 ^ w - 1)) (ex w o) (pt w z o)) (dg z o)
 
 full : (w z o x : ℕ) → x < 2 ^ w → Digits z o x → bit_or z o ≡ 2 ^ w - 1 → x ≡ o
 unfolding Digits
@@ -85,23 +93,27 @@ fin-go w z o x false e l d = (l, d)
 pub fin-is : (b : Bool) (w z o x : ℕ) → (b ≡ true → x < 2 ^ w) → Digits z o x → Is (fin b w z o) x
 unfolding Is fin
 fin-is true w z o x l d = fin-go w z o x _ refl (l refl) d
-fin-is false w z o x l d = refl
+fin-is false w z o x l d = d
 
 -- ---- the operators. Where both arguments are exact, compute.
 
 unfoldable pub ex2 : (ℕ → ℕ → ℕ) → ℕ → Tv → Tv → Tv → Tv
 ex2 f w (ex u a) (ex v b) d = ex w (f a b)
 ex2 f w (ex u a) un d = d
+ex2 f w (ex u a) (dg y n) d = d
 ex2 f w (ex u a) (pt v y n) d = d
 ex2 f w un b d = d
+ex2 f w (dg y n) b d = d
 ex2 f w (pt v y n) b d = d
 
 pub ex2-is : (f : ℕ → ℕ → ℕ) (w : ℕ) (a b d : Tv) (x y : ℕ) → Is a x → Is b y → Is d (f x y) → Is (ex2 f w a b d) (f x y)
 unfolding Is ex2
 ex2-is f w (ex u a) (ex v b) d x y p q r = grind
 ex2-is f w (ex u a) un d x y p q r = r
+ex2-is f w (ex u a) (dg m n) d x y p q r = r
 ex2-is f w (ex u a) (pt v m n) d x y p q r = r
 ex2-is f w un b d x y p q r = r
+ex2-is f w (dg m n) b d x y p q r = r
 ex2-is f w (pt v m n) b d x y p q r = r
 
 unfoldable pub tand : ℕ → Tv → Tv → Tv
@@ -147,6 +159,7 @@ txor-is w a b x y p q = ex2-is bit_xor w a b _ x y p q (fin-is _ w _ _ _
 unfoldable pub tnot : ℕ → Tv → Tv
 tnot w (ex u v) = ex w (bit_not w v)
 tnot w un = fin true w 0 0
+tnot w (dg z o) = fin true w o (z % 2 ^ w)
 tnot w (pt u z o) = fin true w o (z % 2 ^ w)
 
 nothing : (x : ℕ) → Digits 0 0 x
@@ -157,6 +170,9 @@ pub tnot-is : (w : ℕ) (a : Tv) (x : ℕ) → Is a x → Is (tnot w a) (bit_not
 unfolding tnot Is Digits
 tnot-is w (ex u v) x p = grind
 tnot-is w un x p = fin-is true w 0 0 _ (λ e. bit_not-lt-two-pow w x) (nothing _)
+tnot-is w (dg z o) x p = fin-is true w o (z % 2 ^ w) _ (λ e. bit_not-lt-two-pow w x)
+    (λ i. let c = p i in
+      (λ e. grind (c.1, test_bit-bit_not w x i), λ e. grind (c.0, test_bit-mod-two-pow w z i, test_bit-bit_not w x i)))
 tnot-is w (pt u z o) x p = fin-is true w o (z % 2 ^ w) _ (λ e. bit_not-lt-two-pow w x)
     (λ i. let c = p.1 i in
       (λ e. grind (c.1, test_bit-bit_not w x i), λ e. grind (c.0, test_bit-mod-two-pow w z i, test_bit-bit_not w x i)))
@@ -180,6 +196,7 @@ meet-r w a b y q = fin-is _ w _ _ y (λ e. fits-lt w b y q (grind))
 unfoldable pub tite : ℕ → Tv → Tv → Tv → Tv
 tite w (ex u v) a b = cond (eqb v 0) b a
 tite w un a b = meet w a b
+tite w (dg z o) a b = meet w a b
 tite w (pt u z o) a b = meet w a b
 
 arm : (w : ℕ) (a b : Tv) (x y : ℕ) (k : Bool) → Is a x → Is b y → Is (meet w a b) (cond k y x)
@@ -194,17 +211,24 @@ pub tite-is : (w : ℕ) (c a b : Tv) (v x y : ℕ) → Is c v → Is a x → Is 
 unfolding tite Is
 tite-is w (ex u k) a b v x y r p q = subst (λ j. Is (cond (eqb k 0) b a) (cond (eqb j 0) y x)) (sym r) (exact a b x y (eqb k 0) p q)
 tite-is w un a b v x y r p q = arm w a b x y (eqb v 0) p q
+tite-is w (dg z o) a b v x y r p q = arm w a b x y (eqb v 0) p q
 tite-is w (pt u z o) a b v x y r p q = arm w a b x y (eqb v 0) p q
 
 unfoldable pub tslice : Tv → ℕ → ℕ → Tv
 tslice (ex w v) l n = ex n (v / 2 ^ l % 2 ^ n)
 tslice un l n = fin true n 0 0
+tslice (dg z o) l n = fin true n (z / 2 ^ l % 2 ^ n) (o / 2 ^ l % 2 ^ n)
 tslice (pt w z o) l n = fin true n (z / 2 ^ l % 2 ^ n) (o / 2 ^ l % 2 ^ n)
 
 pub tslice-is : (a : Tv) (l n x : ℕ) → Is a x → Is (tslice a l n) (x / 2 ^ l % 2 ^ n)
 unfolding tslice Is Digits
 tslice-is (ex w v) l n x p = grind
 tslice-is un l n x p = fin-is true n 0 0 _ (λ e. mod-lt (x / 2 ^ l) (two-pow-pos n)) (nothing _)
+tslice-is (dg z o) l n x p = fin-is true n _ _ _ (λ e. mod-lt (x / 2 ^ l) (two-pow-pos n))
+    (λ i. let c = p (l + i) in
+      let r = test_bit-mod-two-pow n (x / 2 ^ l) i in let s = test_bit-div-two-pow l x i in
+      (λ e. grind (c.0, r, s, test_bit-mod-two-pow n (z / 2 ^ l) i, test_bit-div-two-pow l z i),
+       λ e. grind (c.1, r, s, test_bit-mod-two-pow n (o / 2 ^ l) i, test_bit-div-two-pow l o i)))
 tslice-is (pt w z o) l n x p = fin-is true n _ _ _ (λ e. mod-lt (x / 2 ^ l) (two-pow-pos n))
     (λ i. let c = p.1 (l + i) in
       let r = test_bit-mod-two-pow n (x / 2 ^ l) i in let s = test_bit-div-two-pow l x i in
@@ -536,10 +560,10 @@ regs-known-is S (r ∷ cs) C t σ x y o p q j =
 unfoldable pub step_known : Part → Known → Known → Known
 step_known P C X = regs_known P.cs C (knowns X leaf P.as_)
 
-pub part_of : Sys → List ℕ → List Carry → Part
+unfoldable pub part_of : Sys → List ℕ → List Carry → Part
 part_of S keep cs = record { as_ = pick keep 0 S.ns; cs = cs }
 
-pub part_ok : Sys → List Carry → Bool
+unfoldable pub part_ok : Sys → List Carry → Bool
 part_ok S cs = wf 0 S.ns && carries_ok S.rs cs
 
 part-fixed : (S : Sys) (keep : List ℕ) (xs : ℕ → ℕ) → wf 0 S.ns ≡ true → Fixed xs (eval S.ns xs) (pick keep 0 S.ns)
@@ -629,3 +653,8 @@ trace-sound S keep cs entry quiet o re iq σ xs h q n k t =
         λ t r. known-of-is quiet leaf (mix S.rs r (xs t)) (all-inputs S.rs quiet r (xs t) iq (q t)) (knows-leaf _) in
     knows-run S keep cs (known_of quiet leaf) (known_of entry (known_of quiet leaf)) σ xs o
       (known-of-is entry (known_of quiet leaf) (mix S.rs σ (xs 0)) (all-regs S.rs entry σ (xs 0) re h) (base 0 σ)) base n k t
+
+-- everything the evaluation computes through, for a proof by refl
+pub unfolding evaluator = (trace, part_of, part_ok, step_known, regs_known, carries_ok, regs_only, inputs_only, known_of, get, put, knowns,
+  pick, nknown, wf, names_below, isreg, rnx, zeros, ones_of, wid, fits, fin, ex2, tand, tor, txor, tnot, meet, tite, tslice, tconcat, teq,
+  tult, tarith, DEEP)
