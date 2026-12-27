@@ -27,7 +27,7 @@ pub data Tv : Type 0 where
   pt : ℕ → ℕ → ℕ → Tv
   ex : ℕ → ℕ → Tv
 
-pub Digits : ℕ → ℕ → ℕ → Type 0
+unfoldable pub Digits : ℕ → ℕ → ℕ → Type 0
 Digits z o x = (i : ℕ) → (test_bit z i ≡ true → test_bit x i ≡ false) × (test_bit o i ≡ true → test_bit x i ≡ true)
 
 unfoldable pub Is : Tv → ℕ → Type 0
